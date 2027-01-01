@@ -32,18 +32,6 @@ $draw = @{
         Add-Fill $g (New-Rounded 24 66 52 21 6) '#2FA4F0' '#0B6CC4'  # 파란 받침
         Add-Fill $g (New-Rounded 36 75 28 12.5 4) '#FFD765' '#FFC42E'
     }
-    taskmgr  = {
-        param($g)
-        Add-Fill $g (New-Rounded 5 9 90 82 11) '#4FC3F7' '#0B5FB0'   # 테두리
-        Add-Fill $g (New-Rounded 13 17 74 66 5) '#12324F' '#0A1F33'  # 화면
-        $grid = New-Object Drawing.Pen (New-Color '#2B5675'), 2
-        foreach ($y in 33.5, 50, 66.5) { $g.DrawLine($grid, 13, [single]$y, 87, [single]$y) }
-        $points = [Drawing.PointF[]]@('13,60', '30,60', '40,32', '53,74', '64,44', '71,56', '87,56' | % {
-                $x, $y = $_ -split ','; New-Object Drawing.PointF ([single]$x), ([single]$y) })
-        $line = New-Object Drawing.Pen (New-Color '#7CF29A'), 7
-        $line.LineJoin = 'Round'
-        $g.DrawLines($line, $points)
-    }
 }
 
 $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" | Select-Object -Last 1

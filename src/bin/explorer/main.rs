@@ -1,5 +1,8 @@
 #![windows_subsystem = "windows"]
 
+mod editor;
+
+use editor::{Click, Editor};
 use eframe::egui::{self, Key, Modifiers};
 use egui_extras::{Column, TableBuilder};
 use rust_desktop_tools::{human_size, setup, sort_header, wide, window};
@@ -378,7 +381,29 @@ enum Act {
     Search,
 }
 
+/// 저장하지 않은 내용을 어떻게 할지 물어본 뒤에 할 일.
+#[derive(Clone, Copy, PartialEq)]
+enum Leave {
+    /// 선택한 다른 파일을 연다.
+    Switch,
+    CloseEditor,
+    Quit,
+}
+
+enum Answer {
+    Save,
+    Discard,
+    Cancel,
+}
+
 struct Explorer {
+    editor: Option<Editor>,
+    /// 하나만 선택한 파일과, 그 파일을 열 시각(이미 처리했으면 None).
+    target: Option<PathBuf>,
+    open_at: Option<f64>,
+    leaving: Option<Leave>,
+    /// 저장하려는 파일을 다른 프로그램이 바꿨다.
+    conflict: bool,
     /// 있으면 entries는 현재 폴더가 아니라 검색 결과다.
     search: Option<Search>,
     places: Vec<(&'static str, PathBuf)>,
@@ -431,6 +456,11 @@ impl Explorer {
             .unwrap_or_else(|| "C:\\".into());
         let (done_tx, done_rx) = mpsc::channel();
         let mut app = Self {
+            editor: None,
+            target: None,
+            open_at: None,
+            leaving: None,
+            conflict: false,
             search: None,
             places,
             dir: start.clone(),
@@ -482,6 +512,9 @@ impl Explorer {
 
     /// 디스크의 변경을 반영한다. 검색 결과에서는 사라진 항목만 뺀다.
     fn sync(&mut self) {
+        if self.editor.as_mut().is_some_and(|e| !e.refresh()) {
+            self.editor = None;
+        }
         if self.search.is_some() {
             self.entries.retain(|e| e.path.symlink_metadata().is_ok());
         } else {
@@ -704,7 +737,8 @@ impl Explorer {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context, rows: &[usize], acts: &mut Vec<Act>) {
-        if ctx.egui_wants_keyboard_input() || self.renaming.is_some() {
+        let asking = self.renaming.is_some() || self.leaving.is_some() || self.conflict;
+        if ctx.egui_wants_keyboard_input() || asking {
             return;
         }
         let (events, modifiers) = ctx.input(|i| (i.events.clone(), i.modifiers));
@@ -972,6 +1006,13 @@ impl Explorer {
         }
         let result = rename(&path, &name);
         if result.is_ok() {
+            if let Some(editor) = &mut self.editor
+                && let Ok(rest) = editor.path.strip_prefix(&path)
+            {
+                // 편집 중인 파일이나 그 파일이 든 폴더의 이름이 바뀌었다.
+                let new = path.with_file_name(&name);
+                editor.path = if rest.as_os_str().is_empty() { new } else { new.join(rest) };
+            }
             self.selected = HashSet::from([path.with_file_name(&name)]);
             self.cursor = Some(path.with_file_name(&name));
             self.anchor = self.cursor.clone();
@@ -988,6 +1029,120 @@ impl Explorer {
             self.renaming = Some((path, name, true));
         }
         self.report(result);
+    }
+
+    fn unsaved(&self) -> bool {
+        self.editor.as_ref().is_some_and(Editor::dirty)
+    }
+
+    /// 하나만 선택한 파일을 편집 창에 연다.
+    fn update_editor(&mut self, ctx: &egui::Context) {
+        let target = match self.selection().as_slice() {
+            [one] => self.entries.iter().find(|e| e.path == *one && !e.is_dir).map(|e| e.path.clone()),
+            _ => None,
+        };
+        let now = ctx.input(|i| i.time);
+        if target != self.target {
+            // 창이 바로 생기면 더블클릭의 두 번째 클릭이 파일이 아니라 새 창에 떨어진다.
+            self.open_at = Some(if self.editor.is_some() { now } else { now + 0.35 });
+            self.target = target;
+        }
+        let Some(open_at) = self.open_at else { return };
+        if now < open_at {
+            ctx.request_repaint_after(Duration::from_secs_f64(open_at - now));
+            return;
+        }
+        let same = self.editor.as_ref().map(|e| &e.path) == self.target.as_ref();
+        if self.unsaved() && !same && self.target.is_some() {
+            self.leaving = Some(Leave::Switch);
+            return;
+        }
+        self.open_at = None;
+        // 고른 파일이 없어도 저장하지 않은 내용은 남겨 둔다.
+        if !same && !self.unsaved() {
+            self.editor = self.target.clone().and_then(Editor::open);
+        }
+    }
+
+    fn save_editor(&mut self, overwrite: bool) -> bool {
+        let Some(editor) = &mut self.editor else { return true };
+        let result = editor.save(overwrite);
+        self.conflict = result == Ok(false);
+        let saved = result == Ok(true);
+        self.report(result.map(|_| ()));
+        if saved {
+            self.sync();
+        }
+        saved
+    }
+
+    fn leave(&mut self, ctx: &egui::Context, leave: Leave, answer: Answer) {
+        self.leaving = None;
+        let go = match answer {
+            Answer::Save => self.save_editor(false),
+            Answer::Discard => true,
+            Answer::Cancel => false,
+        };
+        if go {
+            self.editor = None;
+            if leave == Leave::Quit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else if leave == Leave::Switch
+            && let Some(editor) = &self.editor
+        {
+            self.selected = HashSet::from([editor.path.clone()]);
+            self.cursor = Some(editor.path.clone());
+            self.anchor = self.cursor.clone();
+        }
+    }
+
+    fn editor_dialogs(&mut self, ctx: &egui::Context) {
+        let Some(editor) = &self.editor else { return };
+        let name = editor.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if self.conflict {
+            let (mut overwrite, mut reload, mut cancel) = (false, false, false);
+            let modal = egui::Modal::new(egui::Id::unique("conflict")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.heading("파일이 바뀌었습니다");
+                ui.label(format!("{name} 파일을 다른 프로그램이 바꾸거나 지웠습니다."));
+                ui.horizontal(|ui| {
+                    overwrite = ui.button("내 내용으로 덮어쓰기").clicked();
+                    reload = ui.button("내 수정을 버리고 다시 읽기").clicked();
+                    cancel = ui.button("취소").clicked();
+                });
+            });
+            if overwrite {
+                self.save_editor(true);
+            } else if reload {
+                self.editor = Editor::open(editor.path.clone());
+                self.conflict = false;
+            } else if cancel || modal.should_close() {
+                self.conflict = false;
+            }
+        } else if let Some(leave) = self.leaving {
+            let mut answer = None;
+            let modal = egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading("저장할까요?");
+                ui.label(format!("{name} 파일에 저장하지 않은 내용이 있습니다."));
+                ui.horizontal(|ui| {
+                    for (label, value) in
+                        [("저장", Answer::Save), ("저장 안 함", Answer::Discard), ("취소", Answer::Cancel)]
+                    {
+                        if ui.button(label).clicked() {
+                            answer = Some(value);
+                        }
+                    }
+                });
+            });
+            if answer.is_none() && modal.should_close() {
+                answer = Some(Answer::Cancel);
+            }
+            if let Some(answer) = answer {
+                self.leave(ctx, leave, answer);
+            }
+        }
     }
 }
 
@@ -1008,6 +1163,15 @@ impl eframe::App for Explorer {
             self.sync();
         }
         self.receive_results(&ctx);
+
+        if self.unsaved() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.leaving = Some(Leave::Quit);
+        }
+        let asking = self.leaving.is_some() || self.conflict;
+        if !asking && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) && self.unsaved() {
+            self.save_editor(false);
+        }
 
         let mut acts = Vec::new();
         let rows = self.rows();
@@ -1048,18 +1212,36 @@ impl eframe::App for Explorer {
         egui::Panel::left("places")
             .default_size(150.0)
             .show(ui, |ui| self.sidebar(ui, &mut acts));
+        if let Some(editor) = &mut self.editor {
+            let width = ui.available_width();
+            let click = egui::Panel::right("editor")
+                .default_size(width * 0.45)
+                .size_range(200.0..=(width - 250.0).max(200.0))
+                .show(ui, |ui| editor.ui(ui))
+                .inner;
+            match click {
+                Some(Click::Save) => _ = self.save_editor(false),
+                Some(Click::Close) if self.unsaved() => self.leaving = Some(Leave::CloseEditor),
+                Some(Click::Close) => self.editor = None,
+                None => {}
+            }
+        }
+        // 저장하면 목록을 다시 읽으므로 줄을 다시 계산한다.
+        let rows = self.rows();
         egui::CentralPanel::default().show(ui, |ui| self.table(ui, &rows, &mut acts));
         self.rename_dialog(&ctx);
         for act in acts {
             self.run(&ctx, act);
         }
+        self.update_editor(&ctx);
+        self.editor_dialogs(&ctx);
     }
 }
 
 fn main() -> eframe::Result {
     eframe::run_native(
         "rust-explorer",
-        window("파일 탐색기", [1000.0, 640.0], include_bytes!("../../assets/explorer.png")),
+        window("파일 탐색기", [1000.0, 640.0], include_bytes!("../../../assets/explorer.png")),
         Box::new(|cc| {
             setup(&cc.egui_ctx);
             Ok(Box::new(Explorer::new()))
@@ -1142,6 +1324,124 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn editor_opens_text_and_never_loses_unsaved_changes() {
+        let dir = temp("editor");
+        for (name, text) in [("a.rs", "fn main() {}\n"), ("b.txt", "b"), ("c.bin", "\0")] {
+            fs::write(dir.join(name), text).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = Explorer::new();
+        app.go(dir.clone());
+        let mut time = 0.0;
+        let mut select = |app: &mut Explorer, name: Option<&str>| {
+            app.selected = name.iter().map(|n| dir.join(n)).collect();
+            for _ in 0..5 {
+                time += 0.1;
+                let input = egui::RawInput { time: Some(time), ..Default::default() };
+                let mut host = eframe::Frame::_new_kittest();
+                _ = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut host));
+            }
+            app.editor.as_ref().map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned())
+        };
+        let (a, b) = (Some("a.rs".to_owned()), Some("b.txt".to_owned()));
+        assert_eq!(select(&mut app, Some("a.rs")), a);
+        assert_eq!(select(&mut app, Some("c.bin")), None);
+        assert_eq!(select(&mut app, Some("b.txt")), b);
+        assert_eq!(select(&mut app, None), None);
+
+        // 고친 뒤에는 선택을 풀어도 남고, 다른 파일을 고르면 먼저 묻는다.
+        select(&mut app, Some("a.rs"));
+        app.editor.as_mut().unwrap().text = "new\n".into();
+        assert_eq!(select(&mut app, None), a);
+        assert!(app.leaving.is_none());
+        assert_eq!(select(&mut app, Some("b.txt")), a);
+        assert!(app.leaving == Some(Leave::Switch));
+        app.leave(&ctx, Leave::Switch, Answer::Cancel);
+        assert_eq!(app.selection(), [dir.join("a.rs")]);
+        select(&mut app, Some("b.txt"));
+        app.leave(&ctx, Leave::Switch, Answer::Save);
+        assert_eq!(fs::read_to_string(dir.join("a.rs")).unwrap(), "new\n");
+        assert_eq!(select(&mut app, Some("b.txt")), b);
+
+        // 저장하는 사이 파일이 바뀌었으면 덮어쓰지 않고 내용을 그대로 둔다.
+        app.editor.as_mut().unwrap().text = "mine".into();
+        fs::write(dir.join("b.txt"), "other").unwrap();
+        app.leave(&ctx, Leave::Quit, Answer::Save);
+        assert!(app.conflict && app.unsaved());
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "other");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn typing_ctrl_s_and_dialog_buttons_write_the_file() {
+        let dir = temp("typing");
+        let file = dir.join("a.txt");
+        fs::write(&file, "start").unwrap();
+        fs::write(dir.join("b.txt"), "b").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Explorer::new();
+        app.go(dir.clone());
+        let mut time = 0.0;
+        let mut frame = |app: &mut Explorer, modifiers, mut events: Vec<egui::Event>| {
+            time += 0.1;
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 640.0));
+            let input = egui::RawInput { time: Some(time), events, screen_rect: Some(screen), ..Default::default() };
+            let mut host = eframe::Frame::_new_kittest();
+            let out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut host));
+            let texts = out.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.0)),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>()
+        };
+        // 대화 상자는 맨 위에 그려지므로 같은 글자가 여럿이면 마지막 것을 누른다.
+        let mut click = |app: &mut Explorer, label: &str| {
+            for _ in 0..8 {
+                frame(app, Modifiers::NONE, vec![]);
+            }
+            let texts = frame(app, Modifiers::NONE, vec![]);
+            let pos = texts.iter().rfind(|t| t.0 == label || t.0.ends_with(&format!(" {label}"))).expect(label).1;
+            frame(app, Modifiers::NONE, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let (button, modifiers) = (egui::PointerButton::Primary, Modifiers::NONE);
+                frame(app, modifiers, vec![egui::Event::PointerButton { pos, button, pressed, modifiers }]);
+            }
+            for _ in 0..8 {
+                frame(app, Modifiers::NONE, vec![]);
+            }
+        };
+        let read = || fs::read_to_string(&file).unwrap();
+        click(&mut app, "a.txt");
+        click(&mut app, "start");
+        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+        let send = |app: &mut Explorer, modifiers, event| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::ModifiersChanged(modifiers), event],
+                ..Default::default()
+            };
+            _ = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
+        };
+        send(&mut app, Modifiers::NONE, key(Key::End, Modifiers::NONE));
+        send(&mut app, Modifiers::NONE, egui::Event::Text("가".into()));
+        assert_eq!(app.editor.as_ref().unwrap().text, "start가");
+        // 편집 중의 Delete 키가 파일을 지우면 안 된다.
+        send(&mut app, Modifiers::NONE, key(Key::Delete, Modifiers::NONE));
+        assert!(app.running == 0 && file.exists());
+        assert_eq!(read(), "start");
+        send(&mut app, ctrl, key(Key::S, ctrl));
+        assert_eq!(read(), "start가");
+
+        send(&mut app, Modifiers::NONE, egui::Event::Text("나".into()));
+        click(&mut app, "b.txt");
+        assert!(app.leaving == Some(Leave::Switch));
+        click(&mut app, "저장");
+        assert_eq!(read(), "start가나");
+        assert_eq!(app.editor.as_ref().unwrap().path, dir.join("b.txt"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
     fn find_all(roots: Vec<PathBuf>, needle: &str) -> (Vec<PathBuf>, usize) {
         let (tx, rx) = mpsc::sync_channel::<Entry>(4096);
         let denied = AtomicUsize::new(0);
