@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "system_fonts"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "system_fonts"] }
 egui_extras = "0.38.1"
 sysinfo = { version = "0.40.5", default-features = false, features = ["gpu", "network", "system"] }
 windows-sys = { version = "0.101.0", features = [

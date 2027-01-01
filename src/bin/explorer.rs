@@ -992,6 +992,11 @@ impl Explorer {
 }
 
 impl eframe::App for Explorer {
+    // 창 크기·위치·최대화만 저장하고, 스크롤 위치 같은 화면 상태는 저장하지 않는다.
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         while let Ok(result) = self.done_rx.try_recv() {
