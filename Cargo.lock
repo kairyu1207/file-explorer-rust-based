@@ -2247,6 +2247,9 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui_extras",
+ "raw-window-handle",
+ "windows",
+ "windows-core",
  "windows-sys 0.101.0",
 ]
 

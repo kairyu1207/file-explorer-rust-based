@@ -1,10 +1,13 @@
 #![windows_subsystem = "windows"]
 
 mod editor;
+mod shell;
 
 use editor::{Click, Editor};
+use shell::{DropState, Extract, Thumbs, is_archive};
 use eframe::egui::{self, Key, Modifiers};
 use egui_extras::{Column, TableBuilder};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rust_desktop_tools::{human_size, setup, sort_header, wide, window};
 use std::{
     collections::HashSet,
@@ -21,6 +24,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use windows::Win32::Foundation::HWND;
 use windows_sys::{
     Win32::{
         Foundation::{ERROR_CANCELLED, FILETIME, SYSTEMTIME},
@@ -142,6 +146,13 @@ fn shell_op(
         c if c as u32 == ERROR_CANCELLED => Err("작업이 취소되었습니다".into()),
         c => Err(format!("작업에 실패했습니다 (오류 0x{c:X})")),
     }
+}
+
+/// 같은 폴더 안에서 복사하면 덮어쓰지 않고 사본을 만든다.
+fn transfer_flags(paths: &[PathBuf], to: &Path, moving: bool) -> (u32, u32) {
+    let same_dir = paths.iter().any(|p| p.parent() == Some(to));
+    let rename = if same_dir && !moving { FOF_RENAMEONCOLLISION as u32 } else { 0 };
+    (if moving { FO_MOVE } else { FO_COPY }, FOF_ALLOWUNDO as u32 | rename)
 }
 
 fn rename(old: &Path, name: &str) -> Result<(), String> {
@@ -379,6 +390,14 @@ enum Act {
     Rename,
     NewFolder,
     Search,
+    NewTab(PathBuf),
+    Tab(usize),
+    CloseTab(usize),
+    /// 고른 파일을 다른 창이나 폴더로 끌기 시작한다.
+    Drag,
+    /// 고른 압축 파일의 압축 풀기 메뉴를 불러온다.
+    LoadExtract,
+    Extract(u32),
 }
 
 /// 저장하지 않은 내용을 어떻게 할지 물어본 뒤에 할 일.
@@ -396,7 +415,115 @@ enum Answer {
     Cancel,
 }
 
+/// 탭마다 따로 기억하는 것.
+struct Tab {
+    /// 있으면 entries는 현재 폴더가 아니라 검색 결과다.
+    search: Option<Search>,
+    dir: PathBuf,
+    history: Vec<PathBuf>,
+    pos: usize,
+    address: String,
+    filter: String,
+    entries: Vec<Entry>,
+    selected: HashSet<PathBuf>,
+    /// Shift 선택의 시작점과 키보드 커서.
+    anchor: Option<PathBuf>,
+    cursor: Option<PathBuf>,
+}
+
+impl Tab {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            search: None,
+            history: vec![dir.clone()],
+            dir,
+            pos: 0,
+            address: String::new(),
+            filter: String::new(),
+            entries: Vec::new(),
+            selected: HashSet::new(),
+            anchor: None,
+            cursor: None,
+        }
+    }
+
+    fn title(&self) -> String {
+        let name = match &self.search {
+            Some(search) => format!("🔍 {}", search.query),
+            None => match self.dir.file_name() {
+                Some(name) => name.to_string_lossy().into_owned(),
+                None => self.dir.display().to_string(),
+            },
+        };
+        if name.chars().count() > 24 { name.chars().take(23).chain(['…']).collect() } else { name }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    Content,
+    Tiles,
+    Details,
+    /// 위에서 아래로 채우고 가로로 스크롤한다.
+    List,
+    Small,
+    Icons,
+}
+
+/// Ctrl+휠로 오가는 순서. 숫자는 그림 크기.
+const VIEWS: [(Layout, f32); 13] = [
+    (Layout::Content, 32.0),
+    (Layout::Tiles, 48.0),
+    (Layout::Details, 16.0),
+    (Layout::List, 16.0),
+    (Layout::Small, 16.0),
+    (Layout::Icons, 48.0),
+    (Layout::Icons, 64.0),
+    (Layout::Icons, 80.0),
+    (Layout::Icons, 96.0),
+    (Layout::Icons, 128.0),
+    (Layout::Icons, 160.0),
+    (Layout::Icons, 208.0),
+    (Layout::Icons, 256.0),
+];
+const DETAILS: usize = 2;
+/// 메뉴와 Ctrl+Shift+1~8의 순서. 탐색기와 같다.
+const VIEW_MENU: [(&str, usize); 8] = [
+    ("아주 큰 아이콘", 12),
+    ("큰 아이콘", 8),
+    ("보통 아이콘", 5),
+    ("작은 아이콘", 4),
+    ("목록", 3),
+    ("자세히", DETAILS),
+    ("타일", 1),
+    ("내용", 0),
+];
+
+/// 자세히 보기의 줄 높이.
+const ROW: f32 = 22.0;
+
+/// 파일을 놓을 수 있는 폴더와 화면 위치.
+type Zones = Vec<(egui::Rect, PathBuf)>;
+
 struct Explorer {
+    hwnd: HWND,
+    /// 보고 있는 탭과 그 순서. others는 나머지 탭을 순서대로 담는다.
+    tab: Tab,
+    at: usize,
+    others: Vec<Tab>,
+    /// VIEWS의 위치.
+    view: usize,
+    /// 아직 한 단계가 되지 않은 Ctrl+휠 움직임.
+    wheel: f32,
+    /// 화면에 보이는 첫 항목. 보기를 바꿔도 보던 곳이 남게 한다.
+    first: usize,
+    thumbs: Option<Thumbs>,
+    /// 위아래, 좌우 방향키로 건너뛰는 개수. 0이면 그 방향으로 움직이지 않는다.
+    step: (usize, usize),
+    extract: Option<Extract>,
+    drops: Arc<Mutex<DropState>>,
+    /// 끌고 있는 파일이 올라가 있는 폴더.
+    hover: Option<PathBuf>,
     editor: Option<Editor>,
     /// 하나만 선택한 파일과, 그 파일을 열 시각(이미 처리했으면 None).
     target: Option<PathBuf>,
@@ -404,22 +531,13 @@ struct Explorer {
     leaving: Option<Leave>,
     /// 저장하려는 파일을 다른 프로그램이 바꿨다.
     conflict: bool,
-    /// 있으면 entries는 현재 폴더가 아니라 검색 결과다.
-    search: Option<Search>,
     places: Vec<(&'static str, PathBuf)>,
-    dir: PathBuf,
-    history: Vec<PathBuf>,
-    pos: usize,
-    address: String,
-    filter: String,
     show_hidden: bool,
     sort: (SortKey, bool),
-    entries: Vec<Entry>,
-    selected: HashSet<PathBuf>,
-    /// Shift 선택의 시작점과 키보드 커서.
-    anchor: Option<PathBuf>,
-    cursor: Option<PathBuf>,
+    /// 커서가 보이게 스크롤한다.
     scroll: bool,
+    /// 이 줄이 맨 위에 오게 스크롤한다.
+    scroll_top: Option<usize>,
     /// (경로, 잘라내기 여부)
     clip: Option<(Vec<PathBuf>, bool)>,
     renaming: Option<(PathBuf, String, bool)>,
@@ -432,6 +550,15 @@ struct Explorer {
 fn clip_text(paths: &[PathBuf]) -> String {
     let lines: Vec<_> = paths.iter().map(|p| p.to_string_lossy()).collect();
     lines.join("\n")
+}
+
+/// 주소창이나 명령줄로 받은 경로. 윈도우가 "C:\"를 넘기면 \"가 따옴표로 읽혀 C:"가 된다.
+fn typed_path(dir: &Path, text: &str) -> io::Result<PathBuf> {
+    let mut text = text.trim().trim_matches('"').to_owned();
+    if text.ends_with(':') {
+        text.push('\\');
+    }
+    std::path::absolute(dir.join(text))
 }
 
 impl Explorer {
@@ -450,31 +577,34 @@ impl Explorer {
         .collect();
         let start = std::env::args_os()
             .nth(1)
-            .and_then(|p| std::path::absolute(p).ok())
+            .and_then(|p| typed_path(Path::new(""), &p.to_string_lossy()).ok())
             .filter(|p| p.is_dir())
             .or_else(|| places.first().map(|p| p.1.clone()))
             .unwrap_or_else(|| "C:\\".into());
         let (done_tx, done_rx) = mpsc::channel();
         let mut app = Self {
+            hwnd: HWND::default(),
+            tab: Tab::new(start.clone()),
+            at: 0,
+            others: Vec::new(),
+            view: DETAILS,
+            wheel: 0.0,
+            first: 0,
+            thumbs: None,
+            step: (1, 0),
+            extract: None,
+            drops: Default::default(),
+            hover: None,
             editor: None,
             target: None,
             open_at: None,
             leaving: None,
             conflict: false,
-            search: None,
             places,
-            dir: start.clone(),
-            history: vec![start],
-            pos: 0,
-            address: String::new(),
-            filter: String::new(),
             show_hidden: false,
             sort: (SortKey::Name, false),
-            entries: Vec::new(),
-            selected: HashSet::new(),
-            anchor: None,
-            cursor: None,
             scroll: false,
+            scroll_top: None,
             clip: None,
             renaming: None,
             status: String::new(),
@@ -482,8 +612,80 @@ impl Explorer {
             done_tx,
             done_rx,
         };
-        app.load(app.dir.clone());
+        app.load(start);
         app
+    }
+
+    fn new_tab(&mut self, dir: PathBuf) {
+        let old = std::mem::replace(&mut self.tab, Tab::new(dir.clone()));
+        self.others.insert(self.at, old);
+        self.at += 1;
+        self.status.clear();
+        self.load(dir);
+    }
+
+    fn switch_tab(&mut self, to: usize) {
+        if to == self.at || to > self.others.len() {
+            return;
+        }
+        let new = self.others.remove(if to < self.at { to } else { to - 1 });
+        let old = std::mem::replace(&mut self.tab, new);
+        self.others.insert(if self.at > to { self.at - 1 } else { self.at }, old);
+        self.at = to;
+        self.status.clear();
+        self.scroll = true;
+        self.sync();
+        // 다른 탭에서 정렬을 바꿨을 수 있다.
+        sort_entries(&mut self.tab.entries, self.sort);
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if self.others.is_empty() {
+            return;
+        }
+        if index == self.at {
+            self.switch_tab(if index < self.others.len() { index + 1 } else { index - 1 });
+        }
+        if index < self.at {
+            self.others.remove(index);
+            self.at -= 1;
+        } else {
+            self.others.remove(index - 1);
+        }
+    }
+
+    /// 왼쪽부터의 탭.
+    fn tabs(&self) -> impl Iterator<Item = &Tab> {
+        let (left, right) = self.others.split_at(self.at);
+        left.iter().chain([&self.tab]).chain(right)
+    }
+
+    fn set_view(&mut self, view: usize) {
+        if view != self.view {
+            self.view = view;
+            // 고른 파일이 있으면 그 파일이, 없으면 보던 곳이 화면에 남는다.
+            self.scroll = !self.tab.selected.is_empty();
+            self.scroll_top = (!self.scroll).then_some(self.first);
+        }
+    }
+
+    /// Ctrl+휠 한 칸에 보기를 한 단계 바꾼다.
+    fn zoom(&mut self, ctx: &egui::Context) {
+        ctx.input(|i| {
+            for event in &i.events {
+                if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = event
+                    && modifiers.command
+                {
+                    self.wheel += match unit {
+                        egui::MouseWheelUnit::Point => delta.y / 50.0,
+                        _ => delta.y,
+                    };
+                }
+            }
+        });
+        let steps = self.wheel.trunc();
+        self.wheel -= steps;
+        self.set_view((self.view as f32 + steps).clamp(0.0, (VIEWS.len() - 1) as f32) as usize);
     }
 
     /// 성공했을 때만 현재 폴더를 바꾼다.
@@ -492,15 +694,15 @@ impl Explorer {
         match list_dir(&dir, self.show_hidden) {
             Ok(mut entries) => {
                 sort_entries(&mut entries, self.sort);
-                if self.search.take().is_some() || dir != self.dir {
-                    self.filter.clear();
+                if self.tab.search.take().is_some() || dir != self.tab.dir {
+                    self.tab.filter.clear();
                     self.status.clear();
                 }
-                self.address = dir.display().to_string();
-                self.dir = dir;
-                self.entries = entries;
-                let alive: HashSet<_> = self.entries.iter().map(|e| &e.path).collect();
-                self.selected.retain(|p| alive.contains(p));
+                self.tab.address = dir.display().to_string();
+                self.tab.dir = dir;
+                self.tab.entries = entries;
+                let alive: HashSet<_> = self.tab.entries.iter().map(|e| &e.path).collect();
+                self.tab.selected.retain(|p| alive.contains(p));
                 true
             }
             Err(e) => {
@@ -515,37 +717,37 @@ impl Explorer {
         if self.editor.as_mut().is_some_and(|e| !e.refresh()) {
             self.editor = None;
         }
-        if self.search.is_some() {
-            self.entries.retain(|e| e.path.symlink_metadata().is_ok());
+        if self.tab.search.is_some() {
+            self.tab.entries.retain(|e| e.path.symlink_metadata().is_ok());
         } else {
-            self.load(self.dir.clone());
+            self.load(self.tab.dir.clone());
         }
     }
 
     fn start_search(&mut self, ctx: &egui::Context, roots: Vec<PathBuf>) {
-        let query = self.filter.trim().to_owned();
+        let query = self.tab.filter.trim().to_owned();
         if query.is_empty() {
             return;
         }
-        self.entries.clear();
-        self.selected.clear();
-        (self.anchor, self.cursor) = (None, None);
+        self.tab.entries.clear();
+        self.tab.selected.clear();
+        (self.tab.anchor, self.tab.cursor) = (None, None);
         self.status.clear();
-        self.search = Some(Search::start(ctx, roots, query));
+        self.tab.search = Some(Search::start(ctx, roots, query));
     }
 
     fn receive_results(&mut self, ctx: &egui::Context) {
-        let Some(search) = &mut self.search else { return };
+        let Some(search) = &mut self.tab.search else { return };
         let Some(rx) = &search.rx else { return };
-        let before = self.entries.len();
+        let before = self.tab.entries.len();
         let finished = loop {
-            if self.entries.len() >= MAX_RESULTS {
+            if self.tab.entries.len() >= MAX_RESULTS {
                 search.stop.store(true, Ordering::Relaxed);
                 self.status = format!("결과가 많아 {MAX_RESULTS}개에서 멈췄습니다");
                 break true;
             }
             match rx.try_recv() {
-                Ok(entry) => self.entries.push(entry),
+                Ok(entry) => self.tab.entries.push(entry),
                 Err(mpsc::TryRecvError::Empty) => break false,
                 Err(mpsc::TryRecvError::Disconnected) => break true,
             }
@@ -556,33 +758,29 @@ impl Explorer {
         } else {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if self.entries.len() != before {
-            sort_entries(&mut self.entries, self.sort);
+        if self.tab.entries.len() != before {
+            sort_entries(&mut self.tab.entries, self.sort);
         }
     }
 
     fn go(&mut self, dir: PathBuf) {
-        if self.load(dir.clone()) && self.history[self.pos] != dir {
-            self.history.truncate(self.pos + 1);
-            self.history.push(dir);
-            self.pos += 1;
+        if self.load(dir.clone()) && self.tab.history[self.tab.pos] != dir {
+            self.tab.history.truncate(self.tab.pos + 1);
+            self.tab.history.push(dir);
+            self.tab.pos += 1;
         }
     }
 
     fn go_history(&mut self, pos: usize) {
-        if let Some(dir) = self.history.get(pos).cloned()
+        if let Some(dir) = self.tab.history.get(pos).cloned()
             && self.load(dir)
         {
-            self.pos = pos;
+            self.tab.pos = pos;
         }
     }
 
     fn submit_address(&mut self) {
-        let mut text = self.address.trim().trim_matches('"').to_owned();
-        if text.ends_with(':') {
-            text.push('\\');
-        }
-        match std::path::absolute(self.dir.join(text)) {
+        match typed_path(&self.tab.dir, &self.tab.address) {
             Ok(path) if path.is_file() => self.report(open_file(&path)),
             Ok(path) => self.go(path),
             Err(e) => self.status = e.to_string(),
@@ -594,9 +792,9 @@ impl Explorer {
     }
 
     fn rows(&self) -> Vec<usize> {
-        let needle = self.filter.trim().to_lowercase();
-        (0..self.entries.len())
-            .filter(|&i| self.entries[i].lower.contains(&needle))
+        let needle = self.tab.filter.trim().to_lowercase();
+        (0..self.tab.entries.len())
+            .filter(|&i| self.tab.entries[i].lower.contains(&needle))
             .collect()
     }
 
@@ -604,33 +802,33 @@ impl Explorer {
     fn selection(&self) -> Vec<PathBuf> {
         self.rows()
             .into_iter()
-            .map(|i| &self.entries[i].path)
-            .filter(|p| self.selected.contains(*p))
+            .map(|i| &self.tab.entries[i].path)
+            .filter(|p| self.tab.selected.contains(*p))
             .cloned()
             .collect()
     }
 
     fn select(&mut self, rows: &[usize], row: usize, modifiers: Modifiers) {
-        let path = self.entries[rows[row]].path.clone();
+        let path = self.tab.entries[rows[row]].path.clone();
         let anchor = self
-            .anchor
+            .tab.anchor
             .as_ref()
-            .and_then(|a| rows.iter().position(|&i| self.entries[i].path == *a));
+            .and_then(|a| rows.iter().position(|&i| self.tab.entries[i].path == *a));
         if let (true, Some(anchor)) = (modifiers.shift, anchor) {
-            self.selected = rows[anchor.min(row)..=anchor.max(row)]
+            self.tab.selected = rows[anchor.min(row)..=anchor.max(row)]
                 .iter()
-                .map(|&i| self.entries[i].path.clone())
+                .map(|&i| self.tab.entries[i].path.clone())
                 .collect();
         } else {
             if !modifiers.command {
-                self.selected.clear();
+                self.tab.selected.clear();
             }
-            if !self.selected.remove(&path) {
-                self.selected.insert(path.clone());
+            if !self.tab.selected.remove(&path) {
+                self.tab.selected.insert(path.clone());
             }
-            self.anchor = Some(path.clone());
+            self.tab.anchor = Some(path.clone());
         }
-        self.cursor = Some(path);
+        self.tab.cursor = Some(path);
     }
 
     fn start_op(
@@ -644,8 +842,7 @@ impl Explorer {
         if from.is_empty() {
             return;
         }
-        // SAFETY: 인자가 없고, UI 스레드에서 호출한다.
-        let owner = unsafe { GetActiveWindow() } as isize;
+        let owner = self.hwnd.0 as isize;
         let (tx, ctx) = (self.done_tx.clone(), ctx.clone());
         self.running += 1;
         self.status.clear();
@@ -655,29 +852,55 @@ impl Explorer {
         });
     }
 
+    fn transfer(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, to: PathBuf, moving: bool) {
+        let (func, flags) = transfer_flags(&paths, &to, moving);
+        self.start_op(ctx, func, paths, Some(to), flags);
+    }
+
     fn run(&mut self, ctx: &egui::Context, act: Act) {
         match act {
+            Act::NewTab(dir) => self.new_tab(dir),
+            Act::Tab(index) => self.switch_tab(index),
+            Act::CloseTab(index) => self.close_tab(index),
+            Act::Drag => {
+                let paths = self.selection();
+                if !paths.is_empty() {
+                    self.report(shell::drag(self.hwnd, &paths).map_err(|e| e.message()));
+                }
+            }
+            Act::LoadExtract => {
+                let paths = self.selection();
+                // 압축 파일이 아닌 것이 섞여 있으면 압축 풀기를 보여 주지 않는다.
+                let all = !paths.is_empty() && paths.iter().all(|p| is_archive(p));
+                self.extract = all.then(|| Extract::start(ctx, self.hwnd, paths));
+            }
+            Act::Extract(id) => {
+                if let Some(extract) = self.extract.take() {
+                    self.running += 1;
+                    extract.run(id, self.done_tx.clone());
+                }
+            }
             Act::Go(dir) => self.go(dir),
             Act::Search => self.start_search(ctx, local_drives()),
             // 검색 결과의 항목은 여러 폴더에 있어 붙여넣거나 만들 위치가 분명하지 않다.
-            Act::Paste | Act::NewFolder if self.search.is_some() => {}
+            Act::Paste | Act::NewFolder if self.tab.search.is_some() => {}
             Act::Back => {
-                if self.search.is_some() {
-                    self.load(self.dir.clone());
-                } else if self.pos > 0 {
-                    self.go_history(self.pos - 1)
+                if self.tab.search.is_some() {
+                    self.load(self.tab.dir.clone());
+                } else if self.tab.pos > 0 {
+                    self.go_history(self.tab.pos - 1)
                 }
             }
-            Act::Forward => self.go_history(self.pos + 1),
+            Act::Forward => self.go_history(self.tab.pos + 1),
             Act::Up => {
-                if let Some(parent) = self.dir.parent() {
+                if let Some(parent) = self.tab.dir.parent() {
                     self.go(parent.to_owned())
                 }
             }
             Act::Refresh => self.sync(),
             Act::Open => {
                 let paths = self.selection();
-                let is_dir = |p: &PathBuf| self.entries.iter().any(|e| e.is_dir && e.path == *p);
+                let is_dir = |p: &PathBuf| self.tab.entries.iter().any(|e| e.is_dir && e.path == *p);
                 match paths.as_slice() {
                     [one] if is_dir(one) => self.go(one.clone()),
                     _ => {
@@ -699,16 +922,11 @@ impl Explorer {
                 let Some((paths, cut)) = self.clip.clone() else {
                     return;
                 };
-                let same_dir = paths[0].parent() == Some(&self.dir);
                 if cut {
                     self.clip = None;
-                    if !same_dir {
-                        self.start_op(ctx, FO_MOVE, paths, Some(self.dir.clone()), FOF_ALLOWUNDO as u32);
-                    }
-                } else {
-                    let rename = if same_dir { FOF_RENAMEONCOLLISION as u32 } else { 0 };
-                    let flags = FOF_ALLOWUNDO as u32 | rename;
-                    self.start_op(ctx, FO_COPY, paths, Some(self.dir.clone()), flags);
+                }
+                if !cut || paths[0].parent() != Some(&self.tab.dir) {
+                    self.transfer(ctx, paths, self.tab.dir.clone(), cut);
                 }
             }
             Act::Delete => {
@@ -721,13 +939,13 @@ impl Explorer {
                     self.renaming = Some((path.clone(), name.into_owned(), true));
                 }
             }
-            Act::NewFolder => match new_folder(&self.dir) {
+            Act::NewFolder => match new_folder(&self.tab.dir) {
                 Ok(path) => {
-                    self.filter.clear();
-                    self.load(self.dir.clone());
-                    self.selected = HashSet::from([path.clone()]);
-                    self.anchor = Some(path.clone());
-                    self.cursor = Some(path);
+                    self.tab.filter.clear();
+                    self.load(self.tab.dir.clone());
+                    self.tab.selected = HashSet::from([path.clone()]);
+                    self.tab.anchor = Some(path.clone());
+                    self.tab.cursor = Some(path);
                     self.scroll = true;
                     self.run(ctx, Act::Rename);
                 }
@@ -753,8 +971,20 @@ impl Explorer {
                     acts.push(Act::Paste)
                 }
                 egui::Event::Key {
-                    key, pressed: true, ..
+                    key, physical_key, pressed: true, ..
                 } => match key {
+                    // Shift를 누르면 key가 숫자가 아니라 기호로 온다.
+                    _ if modifiers.command
+                        && modifiers.shift
+                        && let Some(n) = [
+                            Key::Num1, Key::Num2, Key::Num3, Key::Num4,
+                            Key::Num5, Key::Num6, Key::Num7, Key::Num8,
+                        ]
+                        .iter()
+                        .position(|k| *k == physical_key.unwrap_or(key)) =>
+                    {
+                        self.set_view(VIEW_MENU[n].1)
+                    }
                     Key::ArrowLeft if modifiers.alt => acts.push(Act::Back),
                     Key::ArrowRight if modifiers.alt => acts.push(Act::Forward),
                     Key::ArrowUp if modifiers.alt => acts.push(Act::Up),
@@ -765,16 +995,22 @@ impl Explorer {
                     Key::Delete => acts.push(Act::Delete),
                     Key::N if modifiers.command && modifiers.shift => acts.push(Act::NewFolder),
                     Key::A if modifiers.command => {
-                        self.selected = rows.iter().map(|&i| self.entries[i].path.clone()).collect()
+                        self.tab.selected = rows.iter().map(|&i| self.tab.entries[i].path.clone()).collect()
                     }
-                    Key::ArrowUp | Key::ArrowDown if !rows.is_empty() => {
-                        let current = self.cursor.as_ref().and_then(|c| {
-                            rows.iter().position(|&i| self.entries[i].path == *c)
+                    Key::ArrowLeft | Key::ArrowRight if self.step.1 == 0 => {}
+                    Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight if !rows.is_empty() => {
+                        let vertical = matches!(key, Key::ArrowUp | Key::ArrowDown);
+                        let step = if vertical { self.step.0 } else { self.step.1 };
+                        let current = self.tab.cursor.as_ref().and_then(|c| {
+                            rows.iter().position(|&i| self.tab.entries[i].path == *c)
                         });
                         let next = match current {
                             None => 0,
-                            Some(i) if key == Key::ArrowUp => i.saturating_sub(1),
-                            Some(i) => (i + 1).min(rows.len() - 1),
+                            Some(i) if matches!(key, Key::ArrowUp | Key::ArrowLeft) => {
+                                i.checked_sub(step).unwrap_or(i)
+                            }
+                            Some(i) if i + step < rows.len() => i + step,
+                            Some(i) => i,
                         };
                         let shift = Modifiers { shift: modifiers.shift, ..Modifiers::NONE };
                         self.select(rows, next, shift);
@@ -787,6 +1023,37 @@ impl Explorer {
         }
     }
 
+    fn home(&self) -> PathBuf {
+        self.places.first().map_or_else(|| self.tab.dir.clone(), |p| p.1.clone())
+    }
+
+    fn tab_bar(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>, zones: &mut Zones) {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (i, tab) in self.tabs().enumerate() {
+                let label = ui.selectable_label(i == self.at, tab.title());
+                self.drop_zone(&label, &tab.dir, zones);
+                if label.clicked() {
+                    acts.push(Act::Tab(i));
+                }
+                if label.middle_clicked() {
+                    acts.push(Act::CloseTab(i));
+                }
+                label.on_hover_text(tab.dir.display().to_string());
+                if !self.others.is_empty() {
+                    let close = ui.add(egui::Button::new("✕").frame(false));
+                    if close.on_hover_text("탭 닫기 (Ctrl+W)").clicked() {
+                        acts.push(Act::CloseTab(i));
+                    }
+                }
+                ui.separator();
+            }
+            if ui.button("+").on_hover_text("새 탭 (Ctrl+T)").clicked() {
+                acts.push(Act::NewTab(self.home()));
+            }
+        });
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -796,29 +1063,29 @@ impl Explorer {
                     acts.push(act);
                 }
             };
-            let searching = self.search.is_some();
-            button(self.pos > 0 || searching, "←", "뒤로 (Alt+←)", Act::Back);
-            button(self.pos + 1 < self.history.len(), "→", "앞으로 (Alt+→)", Act::Forward);
-            button(self.dir.parent().is_some(), "↑", "위로 (Alt+↑)", Act::Up);
+            let searching = self.tab.search.is_some();
+            button(self.tab.pos > 0 || searching, "←", "뒤로 (Alt+←)", Act::Back);
+            button(self.tab.pos + 1 < self.tab.history.len(), "→", "앞으로 (Alt+→)", Act::Forward);
+            button(self.tab.dir.parent().is_some(), "↑", "위로 (Alt+↑)", Act::Up);
             button(true, "⟲", "새로 고침 (F5)", Act::Refresh);
             let width = (ui.available_width() - 310.0).max(100.0);
-            let address = ui.add(egui::TextEdit::singleline(&mut self.address).desired_width(width));
+            let address = ui.add(egui::TextEdit::singleline(&mut self.tab.address).desired_width(width));
             if address.lost_focus() {
                 if ui.input(|i| i.key_pressed(Key::Enter)) {
                     self.submit_address();
                 } else {
-                    self.address = self.dir.display().to_string();
+                    self.tab.address = self.tab.dir.display().to_string();
                 }
             }
-            let filter = egui::TextEdit::singleline(&mut self.filter)
+            let filter = egui::TextEdit::singleline(&mut self.tab.filter)
                 .hint_text("🔍 이 폴더에서 찾기")
                 .desired_width(ui.available_width() - 110.0);
             let filter = ui.add(filter);
             if filter.changed() {
-                self.selected.clear();
+                self.tab.selected.clear();
             }
             let enter = filter.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let ready = !self.filter.trim().is_empty();
+            let ready = !self.tab.filter.trim().is_empty();
             let search = ui
                 .add_enabled(ready, egui::Button::new("PC 전체 검색").frame_when_inactive(ready))
                 .on_hover_text("모든 로컬 드라이브에서 파일명 찾기 (Enter)");
@@ -828,7 +1095,7 @@ impl Explorer {
         });
         ui.horizontal(|ui| {
             let count = self.selection().len();
-            let in_folder = self.search.is_none();
+            let in_folder = self.tab.search.is_none();
             let mut button = |enabled, text: &str, tip: &str, act| {
                 let button = egui::Button::new(text).frame_when_inactive(enabled);
                 if ui.add_enabled(enabled, button).on_hover_text(tip).clicked() {
@@ -844,35 +1111,249 @@ impl Explorer {
             if in_folder && ui.checkbox(&mut self.show_hidden, "숨김 파일 표시").changed() {
                 acts.push(Act::Refresh);
             }
+            ui.menu_button("보기", |ui| {
+                for (i, (label, view)) in VIEW_MENU.into_iter().enumerate() {
+                    let key = format!("Ctrl+Shift+{}", i + 1);
+                    let button = egui::Button::new(label).selected(self.view == view).shortcut_text(key);
+                    if ui.add(button).clicked() {
+                        self.set_view(view);
+                    }
+                }
+            })
+            .response
+            .on_hover_text("목록 위에서 Ctrl+휠로도 바꿀 수 있습니다");
         });
         ui.add_space(4.0);
     }
 
-    fn sidebar(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+    fn sidebar(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>, zones: &mut Zones) {
+        let mut place = |ui: &mut egui::Ui, label: &str, path: &PathBuf| {
+            let response = ui.selectable_label(self.tab.dir == *path, label);
+            self.drop_zone(&response, path, zones);
+            if response.clicked() {
+                acts.push(Act::Go(path.clone()));
+            }
+            if response.middle_clicked() {
+                acts.push(Act::NewTab(path.clone()));
+            }
+        };
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.add_space(4.0);
             for (label, path) in &self.places {
-                if ui.selectable_label(self.dir == *path, *label).clicked() {
-                    acts.push(Act::Go(path.clone()));
-                }
+                place(ui, label, path);
             }
             ui.separator();
             for drive in drives() {
-                let label = format!("💽 {}", drive.display());
-                if ui.selectable_label(self.dir == drive, label).clicked() {
-                    acts.push(Act::Go(drive));
-                }
+                place(ui, &format!("💽 {}", drive.display()), &drive);
             }
         });
     }
 
-    fn table(&mut self, ui: &mut egui::Ui, rows: &[usize], acts: &mut Vec<Act>) {
+    fn drop_zone(&self, response: &egui::Response, path: &Path, zones: &mut Zones) {
+        zones.push((response.interact_rect, path.to_owned()));
+        if self.hover.as_deref() == Some(path) {
+            let stroke = egui::Stroke::new(1.5, egui::Color32::WHITE);
+            let painter = response.ctx.layer_painter(response.layer_id);
+            painter.rect_stroke(response.interact_rect, 2.0, stroke, egui::StrokeKind::Inside);
+        }
+    }
+
+    /// 모든 보기의 항목이 똑같이 반응하게 한다. 이 항목을 골라야 하면 함께 누른 키를 돌려준다.
+    fn item_input(
+        &self,
+        response: &egui::Response,
+        entry: &Entry,
+        acts: &mut Vec<Act>,
+        zones: &mut Zones,
+    ) -> Option<Modifiers> {
+        let is_selected = self.tab.selected.contains(&entry.path);
+        let mut clicked = None;
+        if response.double_clicked() {
+            clicked = Some(Modifiers::NONE);
+            acts.push(Act::Open);
+        } else if response.clicked() {
+            clicked = Some(response.ctx.input(|i| i.modifiers));
+        } else if response.secondary_clicked() && !is_selected {
+            clicked = Some(Modifiers::NONE);
+        } else if response.drag_started_by(egui::PointerButton::Primary) {
+            clicked = (!is_selected).then_some(Modifiers::NONE);
+            acts.push(Act::Drag);
+        }
+        if entry.is_dir {
+            self.drop_zone(response, &entry.path, zones);
+            if response.middle_clicked() {
+                acts.push(Act::NewTab(entry.path.clone()));
+            }
+        }
+        let archive = !entry.is_dir && is_archive(&entry.path);
+        if archive && response.secondary_clicked() {
+            acts.push(Act::LoadExtract);
+        }
+        response.context_menu(|ui| {
+            if self.tab.search.is_some() && ui.button("파일 위치 열기").clicked() {
+                acts.extend(entry.path.parent().map(|p| Act::Go(p.to_owned())));
+            }
+            if entry.is_dir && ui.button("새 탭에서 열기").clicked() {
+                acts.push(Act::NewTab(entry.path.clone()));
+            }
+            for (label, act) in [
+                ("열기", Act::Open),
+                ("잘라내기", Act::Cut),
+                ("복사", Act::Copy),
+                ("이름 바꾸기", Act::Rename),
+                ("삭제", Act::Delete),
+            ] {
+                if ui.button(label).clicked() {
+                    acts.push(act);
+                }
+            }
+            // 늦게 나타나는 항목이 다른 항목을 밀어 잘못 누르지 않도록 맨 아래에 둔다.
+            if let (true, Some(extract)) = (archive, &self.extract) {
+                ui.separator();
+                match &extract.items {
+                    None => _ = ui.label("압축 풀기 메뉴 불러오는 중…"),
+                    Some(items) => {
+                        for (label, id) in items {
+                            if ui.button(label).clicked() {
+                                acts.push(Act::Extract(*id));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        clicked
+    }
+
+    fn cursor_row(&self, rows: &[usize]) -> Option<usize> {
+        let cursor = self.tab.cursor.as_ref()?;
+        rows.iter().position(|&i| self.tab.entries[i].path == *cursor)
+    }
+
+    /// 자세히를 뺀 모든 보기.
+    fn grid(&mut self, ui: &mut egui::Ui, rows: &[usize], acts: &mut Vec<Act>, zones: &mut Zones) {
+        let ctx = ui.ctx().clone();
+        let (layout, image) = VIEWS[self.view];
+        let space = ui.available_size() - egui::Vec2::splat(16.0); // 스크롤 막대 자리
+        let cell = match layout {
+            Layout::Content => egui::vec2(space.x.max(200.0), 46.0),
+            Layout::Tiles => egui::vec2(250.0, 60.0),
+            Layout::Icons => egui::vec2(image.max(64.0) + 28.0, image + 32.0),
+            _ => egui::vec2(240.0, 22.0),
+        };
+        // 목록만 세로로 먼저 채운다. 한 줄에 들어가는 개수와 줄의 두께를 방향에 맞춰 잡는다.
+        let down = layout == Layout::List;
+        let (length, item, thick) =
+            if down { (space.y, cell.y, cell.x) } else { (space.x, cell.x, cell.y) };
+        let per_line = (length / item).max(1.0) as usize;
+        self.step = if down { (1, per_line) } else { (per_line, 1) };
+        let pixels = match image * ctx.pixels_per_point() {
+            p if p <= 32.0 => 32,
+            p if p <= 96.0 => 96,
+            _ => 256,
+        };
+        let mut thumbs = self.thumbs.take().unwrap_or_else(|| Thumbs::new(&ctx));
+        let target = if std::mem::take(&mut self.scroll) { self.cursor_row(rows) } else { None };
+        let (mut clicked, mut visible, mut top) = (None, Vec::new(), 0);
+        ui.style_mut().always_scroll_the_only_direction = true;
+        let mut area = egui::ScrollArea::new([down, !down]).id_salt(("grid", down)).auto_shrink(false);
+        if let Some(row) = self.scroll_top.take() {
+            area = area.scroll_offset(egui::Vec2::splat((row / per_line) as f32 * thick));
+        }
+        area.show_viewport(ui, |ui, view| {
+            let total = rows.len().div_ceil(per_line) as f32 * thick;
+            let origin = ui.min_rect().min;
+            ui.set_min_size(if down { egui::vec2(total, 0.0) } else { egui::vec2(0.0, total) });
+            let place = |i: usize| {
+                let (line, along) = ((i / per_line) as f32, (i % per_line) as f32);
+                let at = if down { egui::vec2(line, along) } else { egui::vec2(along, line) };
+                egui::Rect::from_min_size(origin + at * cell, cell).shrink(1.0)
+            };
+            if let Some(row) = target {
+                ui.scroll_to_rect(place(row), None);
+            }
+            let (from, to) = if down { (view.left(), view.right()) } else { (view.top(), view.bottom()) };
+            top = ((from + 0.5) / thick).max(0.0) as usize * per_line;
+            let end = ((to / thick).ceil().max(0.0) as usize * per_line).min(rows.len());
+            for index in top..end {
+                let entry = &self.tab.entries[rows[index]];
+                let rect = place(index);
+                let response = ui.interact(rect, ui.scope_id().with(&entry.path), egui::Sense::click_and_drag());
+                if self.tab.selected.contains(&entry.path) {
+                    ui.painter().rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
+                } else if response.hovered() {
+                    ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                }
+
+                let below = layout == Layout::Icons;
+                let center = if below {
+                    egui::pos2(rect.center().x, rect.top() + 4.0 + image / 2.0)
+                } else {
+                    egui::pos2(rect.left() + 4.0 + image / 2.0, rect.center().y)
+                };
+                let key = (entry.path.clone(), entry.modified, pixels);
+                if let Some(texture) = thumbs.get(&key) {
+                    let size = texture.resolution_vec2();
+                    let limit = if size.max_elem() >= pixels as f32 { f32::INFINITY } else { 1.0 };
+                    // 작은 아이콘만 있는 파일은 흐려지지 않게 원래 크기로 둔다.
+                    let size = size * (image / size.max_elem()).min(limit);
+                    let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                    let at = egui::Rect::from_center_size(center, size);
+                    ui.painter().image(texture.id(), at, uv, egui::Color32::WHITE);
+                }
+                visible.push(key);
+
+                let size = if entry.is_dir { String::new() } else { human_size(entry.size) };
+                let left = if below { rect.left() + 2.0 } else { rect.left() + image + 10.0 };
+                let middle = left + (rect.right() - left) * 0.6;
+                let texts = match layout {
+                    Layout::Content => vec![
+                        (left, middle - 8.0, vec![entry.name.clone(), entry.kind.clone()]),
+                        (middle, rect.right(), vec![local_time(entry.modified), size]),
+                    ],
+                    Layout::Tiles => {
+                        vec![(left, rect.right(), vec![entry.name.clone(), entry.kind.clone(), size])]
+                    }
+                    _ => vec![(left, rect.right() - 2.0, vec![entry.name.clone()])],
+                };
+                for (column, (left, right, lines)) in texts.into_iter().enumerate() {
+                    let height = lines.iter().filter(|l| !l.is_empty()).count() as f32 * 18.0;
+                    let y = if below { rect.top() + image + 7.0 } else { rect.center().y - height / 2.0 };
+                    let area = egui::Rect::from_min_max(egui::pos2(left, y), egui::pos2(right, y + height));
+                    let align = if below { egui::Align::Center } else { egui::Align::Min };
+                    let builder = egui::UiBuilder::new()
+                        .id_salt((index, column))
+                        .max_rect(area)
+                        .layout(egui::Layout::top_down(align));
+                    let mut text = ui.new_child(builder);
+                    text.spacing_mut().item_spacing.y = 0.0;
+                    for line in lines.iter().filter(|l| !l.is_empty()) {
+                        text.add(egui::Label::new(line).selectable(false).truncate());
+                    }
+                }
+                if let Some(modifiers) = self.item_input(&response, entry, acts, zones) {
+                    clicked = Some((index, modifiers));
+                }
+            }
+        });
+        self.first = top;
+        thumbs.update(&ctx, visible);
+        self.thumbs = Some(thumbs);
+        if let Some((row, modifiers)) = clicked {
+            self.select(rows, row, modifiers);
+        }
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui, rows: &[usize], acts: &mut Vec<Act>, zones: &mut Zones) {
+        if ui.rect_contains_pointer(ui.max_rect()) {
+            self.zoom(&ui.ctx().clone());
+        }
         // 표보다 먼저 등록해야 행이 클릭을 먼저 받고, 빈 곳만 여기로 온다.
         let background = ui.interact(ui.max_rect(), egui::Id::unique("bg"), egui::Sense::click());
         if background.clicked() {
-            self.selected.clear();
+            self.tab.selected.clear();
         }
-        let in_folder = self.search.is_none();
+        let in_folder = self.tab.search.is_none();
         background.context_menu(|ui| {
             let can_paste = in_folder && self.clip.is_some();
             if can_paste && ui.button("붙여넣기").clicked() {
@@ -886,27 +1367,33 @@ impl Explorer {
             }
         });
 
+        if self.view != DETAILS {
+            self.grid(ui, rows, acts, zones);
+            return;
+        }
+        self.step = (1, 0);
         let (kind, kind_width) = if in_folder { ("유형", 110.0) } else { ("위치", 340.0) };
+        let row_height = ROW + ui.spacing().item_spacing.y;
         let mut table = TableBuilder::new(ui)
             .id_salt(kind)
             .striped(true)
             .resizable(true)
             .auto_shrink(false)
-            .sense(egui::Sense::click())
+            .sense(egui::Sense::click_and_drag())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             // 크기를 바꿀 수 있는 열은 편집 창이 열려도 줄지 않아 나머지 열을 밀어낸다.
             .column(Column::remainder().at_least(120.0).clip(true).resizable(false))
             .column(Column::initial(130.0).clip(true))
             .column(Column::initial(kind_width).clip(true))
             .column(Column::initial(90.0).clip(true));
-        if std::mem::take(&mut self.scroll)
-            && let Some(row) = self
-                .cursor
-                .as_ref()
-                .and_then(|c| rows.iter().position(|&i| self.entries[i].path == *c))
+        if let Some(row) = self.scroll_top.take() {
+            table = table.vertical_scroll_offset(row as f32 * row_height);
+        } else if std::mem::take(&mut self.scroll)
+            && let Some(row) = self.cursor_row(rows)
         {
             table = table.scroll_to_row(row, None);
         }
+        let mut first = usize::MAX;
         let mut sort = self.sort;
         let mut clicked = None;
         table
@@ -923,11 +1410,11 @@ impl Explorer {
                 }
             })
             .body(|body| {
-                body.rows(22.0, rows.len(), |mut row| {
+                body.rows(ROW, rows.len(), |mut row| {
                     let index = row.index();
-                    let entry = &self.entries[rows[index]];
-                    let is_selected = self.selected.contains(&entry.path);
-                    row.set_selected(is_selected);
+                    first = first.min(index);
+                    let entry = &self.tab.entries[rows[index]];
+                    row.set_selected(self.tab.selected.contains(&entry.path));
                     let icon = if entry.is_dir { "📁" } else { "📄" };
                     let size = if entry.is_dir { String::new() } else { human_size(entry.size) };
                     for text in [
@@ -940,39 +1427,18 @@ impl Explorer {
                             ui.add(egui::Label::new(text).selectable(false).truncate());
                         });
                     }
-                    let response = row.response();
-                    if response.double_clicked() {
-                        clicked = Some((index, Modifiers::NONE));
-                        acts.push(Act::Open);
-                    } else if response.clicked() {
-                        clicked = Some((index, response.ctx.input(|i| i.modifiers)));
-                    } else if response.secondary_clicked() && !is_selected {
-                        clicked = Some((index, Modifiers::NONE));
+                    if let Some(modifiers) = self.item_input(&row.response(), entry, acts, zones) {
+                        clicked = Some((index, modifiers));
                     }
-                    response.context_menu(|ui| {
-                        if !in_folder && ui.button("파일 위치 열기").clicked() {
-                            acts.extend(entry.path.parent().map(|p| Act::Go(p.to_owned())));
-                        }
-                        for (label, act) in [
-                            ("열기", Act::Open),
-                            ("잘라내기", Act::Cut),
-                            ("복사", Act::Copy),
-                            ("이름 바꾸기", Act::Rename),
-                            ("삭제", Act::Delete),
-                        ] {
-                            if ui.button(label).clicked() {
-                                acts.push(act);
-                            }
-                        }
-                    });
                 });
             });
         if let Some((row, modifiers)) = clicked {
             self.select(rows, row, modifiers);
         }
+        self.first = if first == usize::MAX { 0 } else { first };
         if sort != self.sort {
             self.sort = sort;
-            sort_entries(&mut self.entries, sort);
+            sort_entries(&mut self.tab.entries, sort);
         }
     }
 
@@ -1014,17 +1480,17 @@ impl Explorer {
                 let new = path.with_file_name(&name);
                 editor.path = if rest.as_os_str().is_empty() { new } else { new.join(rest) };
             }
-            self.selected = HashSet::from([path.with_file_name(&name)]);
-            self.cursor = Some(path.with_file_name(&name));
-            self.anchor = self.cursor.clone();
-            if self.search.is_some() {
-                if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
+            self.tab.selected = HashSet::from([path.with_file_name(&name)]);
+            self.tab.cursor = Some(path.with_file_name(&name));
+            self.tab.anchor = self.tab.cursor.clone();
+            if self.tab.search.is_some() {
+                if let Some(e) = self.tab.entries.iter_mut().find(|e| e.path == path) {
                     e.path = path.with_file_name(&name);
                     e.lower = name.to_lowercase();
                     e.name = name;
                 }
             } else {
-                self.load(self.dir.clone());
+                self.load(self.tab.dir.clone());
             }
         } else {
             self.renaming = Some((path, name, true));
@@ -1039,7 +1505,7 @@ impl Explorer {
     /// 하나만 선택한 파일을 편집 창에 연다.
     fn update_editor(&mut self, ctx: &egui::Context) {
         let target = match self.selection().as_slice() {
-            [one] => self.entries.iter().find(|e| e.path == *one && !e.is_dir).map(|e| e.path.clone()),
+            [one] => self.tab.entries.iter().find(|e| e.path == *one && !e.is_dir).map(|e| e.path.clone()),
             _ => None,
         };
         let now = ctx.input(|i| i.time);
@@ -1092,9 +1558,9 @@ impl Explorer {
         } else if leave == Leave::Switch
             && let Some(editor) = &self.editor
         {
-            self.selected = HashSet::from([editor.path.clone()]);
-            self.cursor = Some(editor.path.clone());
-            self.anchor = self.cursor.clone();
+            self.tab.selected = HashSet::from([editor.path.clone()]);
+            self.tab.cursor = Some(editor.path.clone());
+            self.tab.anchor = self.tab.cursor.clone();
         }
     }
 
@@ -1153,8 +1619,23 @@ impl eframe::App for Explorer {
         false
     }
 
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string("view", self.view.to_string());
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let dropped = {
+            let mut drops = self.drops.lock().unwrap();
+            self.hover = drops.hover.clone();
+            std::mem::take(&mut drops.dropped)
+        };
+        if let Some(extract) = &mut self.extract {
+            extract.update();
+        }
+        for drop in dropped {
+            self.transfer(&ctx, drop.paths, drop.to, drop.moving);
+        }
         while let Ok(result) = self.done_rx.try_recv() {
             self.running -= 1;
             self.sync();
@@ -1175,8 +1656,25 @@ impl eframe::App for Explorer {
         }
 
         let mut acts = Vec::new();
+        let mut zones = Vec::new();
+        if !asking && self.renaming.is_none() {
+            let count = self.others.len() + 1;
+            let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+            ctx.input_mut(|i| {
+                if i.consume_key(shift, Key::Tab) {
+                    acts.push(Act::Tab((self.at + count - 1) % count));
+                } else if i.consume_key(Modifiers::COMMAND, Key::Tab) {
+                    acts.push(Act::Tab((self.at + 1) % count));
+                } else if i.consume_key(Modifiers::COMMAND, Key::T) {
+                    acts.push(Act::NewTab(self.home()));
+                } else if i.consume_key(Modifiers::COMMAND, Key::W) {
+                    acts.push(Act::CloseTab(self.at));
+                }
+            });
+        }
         let rows = self.rows();
         self.keyboard(&ctx, &rows, &mut acts);
+        egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui, &mut acts, &mut zones));
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui, &mut acts));
         // 도구 모음에서 필터나 폴더가 바뀌었을 수 있으므로 다시 계산한다.
         let rows = self.rows();
@@ -1185,14 +1683,14 @@ impl eframe::App for Explorer {
                 ui.label(format!("{}개 항목", rows.len()));
                 let chosen: Vec<_> = rows
                     .iter()
-                    .map(|&i| &self.entries[i])
-                    .filter(|e| self.selected.contains(&e.path))
+                    .map(|&i| &self.tab.entries[i])
+                    .filter(|e| self.tab.selected.contains(&e.path))
                     .collect();
                 if !chosen.is_empty() {
                     let size = chosen.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
                     ui.label(format!("{}개 선택 ({})", chosen.len(), human_size(size)));
                 }
-                if let Some(search) = &self.search {
+                if let Some(search) = &self.tab.search {
                     if search.rx.is_some() {
                         ui.spinner();
                     }
@@ -1212,7 +1710,7 @@ impl eframe::App for Explorer {
         });
         egui::Panel::left("places")
             .default_size(150.0)
-            .show(ui, |ui| self.sidebar(ui, &mut acts));
+            .show(ui, |ui| self.sidebar(ui, &mut acts, &mut zones));
         if let Some(editor) = &mut self.editor {
             let width = ui.available_width();
             let click = egui::Panel::right("editor")
@@ -1229,7 +1727,16 @@ impl eframe::App for Explorer {
         }
         // 저장하면 목록을 다시 읽으므로 줄을 다시 계산한다.
         let rows = self.rows();
-        egui::CentralPanel::default().show(ui, |ui| self.table(ui, &rows, &mut acts));
+        egui::CentralPanel::default().show(ui, |ui| self.table(ui, &rows, &mut acts, &mut zones));
+        {
+            // 답을 기다리는 창이 떠 있으면 파일을 받지 않는다.
+            let ready = self.renaming.is_none() && self.leaving.is_none() && !self.conflict;
+            let scale = ctx.pixels_per_point();
+            let mut drops = self.drops.lock().unwrap();
+            drops.zones = zones.into_iter().filter(|_| ready).map(|(r, p)| (r * scale, p)).collect();
+            // 검색 결과에는 놓을 폴더가 정해져 있지 않다.
+            drops.current = (ready && self.tab.search.is_none()).then(|| self.tab.dir.clone());
+        }
         self.rename_dialog(&ctx);
         for act in acts {
             self.run(&ctx, act);
@@ -1245,7 +1752,14 @@ fn main() -> eframe::Result {
         window("파일 탐색기", [1000.0, 640.0], include_bytes!("../../../assets/explorer.png")),
         Box::new(|cc| {
             setup(&cc.egui_ctx);
-            Ok(Box::new(Explorer::new()))
+            let mut app = Explorer::new();
+            let view = cc.storage.and_then(|s| s.get_string("view")?.parse().ok());
+            app.view = view.filter(|v| *v < VIEWS.len()).unwrap_or(DETAILS);
+            if let Ok(RawWindowHandle::Win32(handle)) = cc.window_handle().map(|h| h.as_raw()) {
+                app.hwnd = HWND(handle.hwnd.get() as _);
+                shell::accept_drops(app.hwnd, &cc.egui_ctx, &app.drops)?;
+            }
+            Ok(Box::new(app))
         }),
     )
 }
@@ -1313,14 +1827,27 @@ mod tests {
     }
 
     #[test]
+    fn typed_paths_accept_drives_and_quotes() {
+        let dir = Path::new("C:\\Windows");
+        for (text, path) in [
+            ("C:\"", "C:\\"),
+            ("C:", "C:\\"),
+            ("\"C:\\새 폴더\"", "C:\\새 폴더"),
+            ("System32", "C:\\Windows\\System32"),
+        ] {
+            assert_eq!(typed_path(dir, text).unwrap(), Path::new(path));
+        }
+    }
+
+    #[test]
     fn filtered_out_files_are_not_acted_on() {
         let dir = temp("filter");
         fs::write(dir.join("keep.txt"), "").unwrap();
         fs::write(dir.join("drop.txt"), "").unwrap();
         let mut app = Explorer::new();
         app.go(dir.clone());
-        app.selected = app.entries.iter().map(|e| e.path.clone()).collect();
-        app.filter = "DROP".into();
+        app.tab.selected = app.tab.entries.iter().map(|e| e.path.clone()).collect();
+        app.tab.filter = "DROP".into();
         assert_eq!(app.selection(), [dir.join("drop.txt")]);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1336,7 +1863,7 @@ mod tests {
         app.go(dir.clone());
         let mut time = 0.0;
         let mut select = |app: &mut Explorer, name: Option<&str>| {
-            app.selected = name.iter().map(|n| dir.join(n)).collect();
+            app.tab.selected = name.iter().map(|n| dir.join(n)).collect();
             for _ in 0..5 {
                 time += 0.1;
                 let input = egui::RawInput { time: Some(time), ..Default::default() };
@@ -1448,6 +1975,127 @@ mod tests {
         assert_eq!(app.editor.as_ref().unwrap().path, dir.join("b.txt"));
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn tabs_keep_their_own_state_and_order() {
+        let dir = temp("tabs");
+        for name in ["a", "b", "c"] {
+            fs::create_dir(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("x.txt"), "").unwrap();
+        }
+        let titles = |app: &Explorer| app.tabs().map(Tab::title).collect::<Vec<_>>().join(" ");
+        let mut app = Explorer::new();
+        app.go(dir.join("a"));
+        app.tab.selected = HashSet::from([dir.join("a").join("x.txt")]);
+        app.tab.filter = "x".into();
+        app.new_tab(dir.join("b"));
+        app.new_tab(dir.join("c"));
+        assert_eq!((titles(&app).as_str(), app.at), ("a b c", 2));
+        assert!(app.selection().is_empty());
+        for to in [0, 2, 1, 0] {
+            app.switch_tab(to);
+            assert_eq!((titles(&app).as_str(), app.at), ("a b c", to));
+            assert_eq!(app.tab.dir, dir.join(["a", "b", "c"][to]));
+        }
+        assert_eq!((app.selection().len(), app.tab.filter.as_str()), (1, "x"));
+        app.close_tab(0);
+        assert_eq!((titles(&app).as_str(), app.at, &app.tab.dir), ("b c", 0, &dir.join("b")));
+        app.switch_tab(1);
+        app.close_tab(0);
+        assert_eq!((titles(&app).as_str(), app.at, &app.tab.dir), ("c", 0, &dir.join("c")));
+        app.close_tab(0);
+        assert_eq!(titles(&app), "c");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wheel_views_thumbnails_and_drops() {
+        let dir = temp("grid");
+        fs::create_dir(dir.join("0")).unwrap();
+        for i in 1..90 {
+            fs::write(dir.join(format!("{i:02}.png")), include_bytes!("../../../assets/explorer.png")).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = Explorer::new();
+        app.go(dir.clone());
+        let frame = |app: &mut Explorer, events| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 640.0));
+            let input = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+            _ = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
+        };
+        let wheel = |app: &mut Explorer, y: f32, modifiers| {
+            let (unit, delta) = (egui::MouseWheelUnit::Line, egui::vec2(0.0, y));
+            let (phase, source) = (egui::TouchPhase::Move, egui::MouseWheelSource::Wheel);
+            frame(app, vec![egui::Event::MouseWheel { unit, delta, modifiers, phase, source }]);
+            for _ in 0..10 {
+                frame(app, vec![]);
+            }
+        };
+        let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+        frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(600.0, 400.0))]);
+        frame(&mut app, vec![]);
+        wheel(&mut app, -1.0, Modifiers::NONE);
+        assert_eq!(app.view, DETAILS);
+        // 보던 곳이 보기를 바꿔도 화면에 남는다.
+        app.scroll_top = Some(40);
+        for _ in 0..30 {
+            frame(&mut app, vec![]);
+        }
+        assert_eq!(app.first, 40);
+        wheel(&mut app, 3.0, ctrl);
+        assert_eq!(app.view, 5);
+        for _ in 0..30 {
+            frame(&mut app, vec![]);
+        }
+        assert!(app.first <= 40 && app.first + app.step.0 > 40, "{}", app.first);
+        for (y, view) in [(0.5, 5), (0.5, 6), (-2.0, 4), (-1.0, 3), (-1.0, DETAILS), (-9.0, 0), (99.0, 12)] {
+            wheel(&mut app, y, ctrl);
+            assert_eq!(app.view, view);
+        }
+
+        let press = |app: &mut Explorer, key| {
+            let modifiers = Modifiers::NONE;
+            frame(app, vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+            app.tab.entries.iter().position(|e| Some(&e.path) == app.tab.cursor.as_ref()).unwrap()
+        };
+        app.set_view(8);
+        frame(&mut app, vec![]);
+        let columns = app.step.0;
+        assert!(columns > 2);
+        assert_eq!(press(&mut app, Key::ArrowDown), 0);
+        assert_eq!(press(&mut app, Key::ArrowRight), 1);
+        assert_eq!(press(&mut app, Key::ArrowDown), columns + 1);
+        assert_eq!(press(&mut app, Key::ArrowUp), 1);
+        assert_eq!(press(&mut app, Key::ArrowUp), 1);
+        app.set_view(3); // 목록은 아래로 먼저 채운다.
+        frame(&mut app, vec![]);
+        assert_eq!(press(&mut app, Key::ArrowDown), 2);
+        assert_eq!(press(&mut app, Key::ArrowRight), 2 + app.step.1);
+        assert_eq!(press(&mut app, Key::ArrowLeft), 2);
+        app.set_view(8);
+        let first = &app.tab.entries[1];
+        let key = (first.path.clone(), first.modified, 96);
+        let start = Instant::now();
+        while app.thumbs.as_ref().unwrap().get(&key).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20), "썸네일이 나오지 않음");
+            std::thread::sleep(Duration::from_millis(20));
+            frame(&mut app, vec![]);
+        }
+
+        // 놓을 곳이 등록되고, 놓은 파일은 그 폴더로 간다.
+        assert!(app.drops.lock().unwrap().zones.iter().any(|z| z.1 == dir.join("0")));
+        let drop = shell::Dropped { paths: vec![dir.join("01.png")], to: dir.join("0"), moving: true };
+        app.drops.lock().unwrap().dropped.push(drop);
+        frame(&mut app, vec![]);
+        while app.running > 0 {
+            std::thread::sleep(Duration::from_millis(20));
+            frame(&mut app, vec![]);
+        }
+        assert!(app.status.is_empty(), "{}", app.status);
+        assert!(dir.join("0").join("01.png").exists() && !dir.join("01.png").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn find_all(roots: Vec<PathBuf>, needle: &str) -> (Vec<PathBuf>, usize) {
         let (tx, rx) = mpsc::sync_channel::<Entry>(4096);
         let denied = AtomicUsize::new(0);
@@ -1483,18 +2131,18 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = Explorer::new();
         app.go(dir.clone());
-        app.filter = "final".into();
+        app.tab.filter = "final".into();
         app.start_search(&ctx, vec![dir.clone()]);
-        while app.search.as_ref().unwrap().rx.is_some() {
+        while app.tab.search.as_ref().unwrap().rx.is_some() {
             app.receive_results(&ctx);
         }
-        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.tab.entries.len(), 1);
         fs::remove_file(deep.join("보고서 Final.TXT")).unwrap();
         app.sync();
-        assert!(app.entries.is_empty());
+        assert!(app.tab.entries.is_empty());
         app.run(&ctx, Act::Back);
-        assert!(app.search.is_none() && app.filter.is_empty() && app.dir == dir);
-        assert_eq!(app.entries.len(), 2);
+        assert!(app.tab.search.is_none() && app.tab.filter.is_empty() && app.tab.dir == dir);
+        assert_eq!(app.tab.entries.len(), 2);
         fs::remove_dir(deep.join("loop")).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1578,17 +2226,17 @@ mod tests {
         assert_eq!(names(&app), ["a.txt"]);
         click(&mut app, "sub", Primary, Modifiers::NONE, 1); // 메뉴 닫기
         click(&mut app, "sub", Primary, Modifiers::NONE, 2);
-        assert_eq!(app.dir, dir.join("sub"));
+        assert_eq!(app.tab.dir, dir.join("sub"));
 
         let mut press = |app: &mut Explorer, key, modifiers| {
             let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
             frame(app, modifiers, vec![event]);
         };
         press(&mut app, Key::ArrowLeft, Modifiers::ALT);
-        assert_eq!(app.dir, dir);
+        assert_eq!(app.tab.dir, dir);
         press(&mut app, Key::A, Modifiers::COMMAND | Modifiers::CTRL);
         assert_eq!(names(&app).len(), 4);
-        app.cursor = None;
+        app.tab.cursor = None;
         press(&mut app, Key::ArrowDown, Modifiers::NONE);
         press(&mut app, Key::ArrowDown, Modifiers::NONE);
         assert_eq!(names(&app), ["a.txt"]);

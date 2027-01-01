@@ -37,6 +37,8 @@ pub fn window(title: &str, size: [f32; 2], icon_png: &[u8]) -> eframe::NativeOpt
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_inner_size(size)
+            // winit의 처리기는 놓은 위치와 복사·이동 구분을 알려 주지 않아, 앱이 직접 등록한다.
+            .with_drag_and_drop(false)
             .with_icon(eframe::icon_data::from_png_bytes(icon_png).expect("내장 아이콘")),
         ..Default::default()
     }
