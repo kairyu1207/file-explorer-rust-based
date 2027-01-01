@@ -19,7 +19,8 @@ Tested only on Windows 11.
 - **Tabs**: `Ctrl+T` to open, `Ctrl+W` to close, `Ctrl+Tab` to switch
 - **Views**: change with `Ctrl+wheel` or `Ctrl+Shift+1` to `8`. Pictures and videos show thumbnails.
 - **Whole-PC search**: find files by name on every local drive
-- **Preview and edit**: select a text or code file (up to 1 MB) to open it beside the list, and save with `Ctrl+S`
+- **Preview and edit**: select a text or code file to open it beside the list, and save with `Ctrl+S`. Files over 1 MB show only their beginning and are read-only.
+- **Markdown**: `.md` files are shown formatted, with a button to switch to the text for editing. Images are not shown.
 - **Drag and drop**: move or copy files to other programs, folders and tabs
 - **Archive extraction**: shows the extraction menu of your installed archive program, such as Bandizip or 7-Zip, when you right-click an archive
 

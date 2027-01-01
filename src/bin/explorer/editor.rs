@@ -2,14 +2,24 @@
 
 use crate::lang::{t, tf};
 use eframe::egui::{self, Color32, text::LayoutJob};
+use egui_commonmark::{CommonMarkCache, CommonMarkScrollOptions, CommonMarkViewer};
 use egui_extras::syntax_highlighting::{CodeTheme, TokenType, highlight};
-use std::{fs, io::Write, os::windows::fs::MetadataExt, path::PathBuf, ptr::null, ptr::null_mut};
+use rust_desktop_tools::human_size;
+use std::{
+    fs,
+    io::{Read, Write},
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+};
 use windows_sys::Win32::Globalization::{
     MB_ERR_INVALID_CHARS, MultiByteToWideChar, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
 };
 
 // shortcut: reads and lays out the whole file on the UI thread. For larger files, draw only the visible part.
 const MAX_SIZE: u64 = 1 << 20;
+/// How much of a larger file is shown.
+const PART_SIZE: u64 = 1 << 18;
 /// Cloud-only files that would start downloading when read (OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS).
 const NOT_LOCAL: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
 const CP949: u32 = 949;
@@ -42,6 +52,17 @@ fn decode(bytes: &[u8]) -> Option<(String, Encoding)> {
     };
     let binary = |c: char| c.is_control() && !"\t\n\r\u{c}\u{1b}".contains(c);
     (!text.contains(binary)).then_some((text, encoding))
+}
+
+/// Decodes the beginning of a file, up to the last complete line if there is one.
+fn decode_part(bytes: &[u8]) -> Option<(String, Encoding)> {
+    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1);
+    // The cut may still be inside a character of up to 4 bytes.
+    (0..4).find_map(|cut| decode(&bytes[..end.saturating_sub(cut)]))
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 
 fn encode(text: &str, encoding: Encoding) -> Result<Vec<u8>, String> {
@@ -122,6 +143,11 @@ pub struct Editor {
     crlf: bool,
     /// True until first drawn. Clears the previous file's cursor, undo history and scroll position.
     fresh: bool,
+    /// Full size of a file that is too large to edit. Only its beginning is in text.
+    partial: Option<u64>,
+    /// Markdown is shown formatted instead of as text.
+    preview: bool,
+    markdown: CommonMarkCache,
 }
 
 #[derive(PartialEq)]
@@ -131,18 +157,23 @@ pub enum Click {
 }
 
 impl Editor {
-    /// None if the file is not text, too large or unreadable.
+    /// None if the file is not text or unreadable.
     pub fn open(path: PathBuf) -> Option<Self> {
         let meta = fs::metadata(&path).ok()?;
-        if !meta.is_file() || meta.len() > MAX_SIZE || meta.file_attributes() & NOT_LOCAL != 0 {
+        if !meta.is_file() || meta.file_attributes() & NOT_LOCAL != 0 {
             return None;
         }
-        let disk = fs::read(&path).ok()?;
-        let (raw, encoding) = decode(&disk)?;
+        let partial = (meta.len() > MAX_SIZE).then_some(meta.len());
+        let mut disk = Vec::new();
+        let limit = if partial.is_some() { PART_SIZE } else { u64::MAX };
+        fs::File::open(&path).ok()?.take(limit).read_to_end(&mut disk).ok()?;
+        let (raw, encoding) = if partial.is_some() { decode_part(&disk)? } else { decode(&disk)? };
         let text = raw.replace("\r\n", "\n");
         // Mixed line breaks are unified to the more common style. Files without any use the Windows style.
         let crlf = (raw.len() - text.len()) * 2 >= text.matches('\n').count();
-        Some(Self { path, saved: text.clone(), text, disk, encoding, crlf, fresh: true })
+        let preview = is_markdown(&path);
+        let (saved, markdown) = (text.clone(), CommonMarkCache::default());
+        Some(Self { path, saved, text, disk, encoding, crlf, fresh: true, partial, preview, markdown })
     }
 
     pub fn dirty(&self) -> bool {
@@ -155,14 +186,18 @@ impl Editor {
             return true;
         }
         let Some(new) = Self::open(self.path.clone()) else { return false };
-        if new.disk != self.disk {
-            *self = Self { fresh: self.fresh, ..new };
+        if new.disk != self.disk || new.partial != self.partial {
+            *self = Self { fresh: self.fresh, preview: self.preview, ..new };
         }
         true
     }
 
     /// Returns Ok(false) without writing if another program changed the file in the meantime.
     pub fn save(&mut self, overwrite: bool) -> Result<bool, String> {
+        // Writing the shown part would cut off the rest of the file.
+        if self.partial.is_some() {
+            return Ok(true);
+        }
         let mut text = self.text.replace("\r\n", "\n");
         if self.crlf {
             text = text.replace('\n', "\r\n");
@@ -193,8 +228,18 @@ impl Editor {
                 }
                 let dirty = self.dirty();
                 let save = egui::Button::new(t("Save")).frame_when_inactive(dirty);
-                if ui.add_enabled(dirty, save).on_hover_text("Ctrl+S").clicked() {
+                if let Some(size) = self.partial {
+                    ui.label(tf("First {} of {} (read-only)", &[&human_size(PART_SIZE), &human_size(size)]));
+                } else if ui.add_enabled(dirty, save).on_hover_text("Ctrl+S").clicked() {
                     click = Some(Click::Save);
+                }
+                if is_markdown(&self.path) {
+                    let label = if self.preview { t("Show as text") } else { t("Preview") };
+                    if ui.button(label).clicked() {
+                        self.preview = !self.preview;
+                        self.fresh = true;
+                        self.markdown = CommonMarkCache::default();
+                    }
                 }
                 let encoding = match self.encoding {
                     Encoding::Utf8 => "UTF-8",
@@ -213,8 +258,24 @@ impl Editor {
             });
         });
         ui.separator();
-        self.text_ui(ui);
+        if self.preview && is_markdown(&self.path) {
+            self.markdown_ui(ui);
+        } else {
+            self.text_ui(ui);
+        }
         click
+    }
+
+    fn markdown_ui(&mut self, ui: &mut egui::Ui) {
+        // The theme makes all text white, which would hide bold text and links.
+        let visuals = ui.visuals_mut();
+        visuals.override_text_color = None;
+        visuals.widgets.noninteractive.fg_stroke.color = Color32::WHITE;
+        visuals.widgets.active.fg_stroke.color = Color32::from_rgb(255, 215, 130);
+        visuals.hyperlink_color = Color32::from_rgb(105, 180, 245);
+        let id = egui::Id::unique(("markdown", &self.path));
+        let options = CommonMarkScrollOptions::default().viewport_cache(true);
+        CommonMarkViewer::new().show_scrollable(id, ui, &mut self.markdown, &options, &self.text);
     }
 
     fn text_ui(&mut self, ui: &mut egui::Ui) {
@@ -241,7 +302,10 @@ impl Editor {
         let gutter = digits as f32 * ui.fonts_mut(|f| f.glyph_width(&font, '0')) + 16.0;
         scroll.show(ui, |ui| {
             let margin = egui::Margin { left: gutter as i8 + 6, right: 8, top: 2, bottom: 2 };
-            let output = egui::TextEdit::multiline(&mut self.text)
+            // A &str can be selected and copied, but not edited.
+            let mut fixed = self.text.as_str();
+            let text: &mut dyn egui::TextBuffer = if self.partial.is_some() { &mut fixed } else { &mut self.text };
+            let output = egui::TextEdit::multiline(text)
                 .id(id)
                 .code_editor()
                 .frame(egui::Frame::NONE.inner_margin(margin))
@@ -347,8 +411,60 @@ mod tests {
             fs::write(&path, binary).unwrap();
             assert!(Editor::open(path.clone()).is_none(), "{binary:?}");
         }
-        fs::write(&path, vec![b'a'; MAX_SIZE as usize + 1]).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn large_files_show_the_beginning_and_are_never_written() {
+        let path = std::env::temp_dir().join(format!("rust-editor-l-{}.csv", std::process::id()));
+        let text = "이름,값 1,2\r\n".repeat(MAX_SIZE as usize / 12);
+        let utf16 = |f: fn(u16) -> [u8; 2]| "\u{FEFF}".encode_utf16().chain(text.encode_utf16()).flat_map(f).collect();
+        let one_line = "한".repeat(MAX_SIZE as usize / 2).into_bytes();
+        let files: [(Vec<u8>, Encoding); 5] = [
+            (text.clone().into_bytes(), Encoding::Utf8),
+            (to_cp949(&text).unwrap(), Encoding::Cp949),
+            (utf16(u16::to_le_bytes), Encoding::Utf16Le),
+            (utf16(u16::to_be_bytes), Encoding::Utf16Be),
+            (one_line, Encoding::Utf8),
+        ];
+        for (bytes, encoding) in files {
+            assert!(bytes.len() as u64 > MAX_SIZE);
+            fs::write(&path, &bytes).unwrap();
+            let mut editor = Editor::open(path.clone()).unwrap();
+            assert_eq!((editor.encoding, editor.partial), (encoding, Some(bytes.len() as u64)));
+            assert!(editor.text.len() > 100_000);
+            // Typing has no effect.
+            let ctx = egui::Context::default();
+            _ = ctx.run_ui(Default::default(), |ui| _ = editor.ui(ui));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("editor text")));
+            let events = vec![egui::Event::Text("x".into())];
+            _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| _ = editor.ui(ui));
+            assert!(!editor.dirty());
+            for overwrite in [false, true] {
+                assert_eq!(editor.save(overwrite), Ok(true));
+                assert!(fs::read(&path).unwrap() == bytes);
+            }
+        }
+        let mut binary = vec![b'a'; MAX_SIZE as usize + 1];
+        binary[100] = 0;
+        fs::write(&path, binary).unwrap();
         assert!(Editor::open(path.clone()).is_none());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn markdown_is_formatted_until_switched_to_text() {
+        let path = std::env::temp_dir().join(format!("rust-editor-m-{}.md", std::process::id()));
+        fs::write(&path, "# Title\n\nSome **bold** text\n\n| a | b |\n|---|---|\n| 1 | 2 |\n").unwrap();
+        let mut editor = Editor::open(path.clone()).unwrap();
+        let ctx = egui::Context::default();
+        let raw = |editor: &mut Editor| {
+            let out = ctx.run_ui(Default::default(), |ui| _ = editor.ui(ui));
+            out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("# Title")))
+        };
+        assert!(!raw(&mut editor));
+        editor.preview = false;
+        assert!(raw(&mut editor));
         fs::remove_file(path).unwrap();
     }
 }

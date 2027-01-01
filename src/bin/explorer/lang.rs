@@ -122,6 +122,10 @@ const TEXTS: &[[&str; 5]] = &[
     ["Another program changed or deleted {}.", "{} 파일을 다른 프로그램이 바꾸거나 지웠습니다.", "別のプログラムが {} を変更または削除しました。", "其他程序更改或删除了 {}。", "Otro programa modificó o eliminó {}."],
     ["Overwrite with my version", "내 내용으로 덮어쓰기", "自分の内容で上書き", "用我的内容覆盖", "Sobrescribir con mi versión"],
     ["Discard my changes and reload", "내 수정을 버리고 다시 읽기", "自分の変更を破棄して再読み込み", "放弃我的更改并重新加载", "Descartar mis cambios y recargar"],
+    // Editor
+    ["Preview", "미리보기", "プレビュー", "预览", "Vista previa"],
+    ["Show as text", "글자로 보기", "テキストで表示", "以文本显示", "Ver como texto"],
+    ["First {} of {} (read-only)", "앞부분 {} / 전체 {} (읽기 전용)", "先頭 {} / 全体 {} (読み取り専用)", "前 {} / 共 {}（只读）", "Primeros {} de {} (solo lectura)"],
     // Errors
     ["Could not open (error {})", "열 수 없습니다 (오류 {})", "開けませんでした (エラー {})", "无法打开（错误 {}）", "No se pudo abrir (error {})"],
     ["Invalid path", "잘못된 경로입니다", "パスが正しくありません", "路径无效", "Ruta no válida"],

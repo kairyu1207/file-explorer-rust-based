@@ -529,9 +529,11 @@ struct Explorer {
     /// Folder under the files being dragged.
     hover: Option<PathBuf>,
     editor: Option<Editor>,
-    /// The only selected file, and when to open it (None once handled).
+    /// The only selected file, and whether it still has to be opened in the editor.
     target: Option<PathBuf>,
-    open_at: Option<f64>,
+    pending: bool,
+    /// When the editor pane last appeared beside the list.
+    appeared: f64,
     leaving: Option<Leave>,
     /// Asking for the interface language, on the first start.
     choosing: bool,
@@ -604,7 +606,8 @@ impl Explorer {
             hover: None,
             editor: None,
             target: None,
-            open_at: None,
+            pending: false,
+            appeared: f64::NEG_INFINITY,
             leaving: None,
             choosing: false,
             update: Update::load(None),
@@ -1559,15 +1562,11 @@ impl Explorer {
             [one] => self.tab.entries.iter().find(|e| e.path == *one && !e.is_dir).map(|e| e.path.clone()),
             _ => None,
         };
-        let now = ctx.input(|i| i.time);
         if target != self.target {
-            // If the pane opened at once, the second click of a double-click would land on it instead of the file.
-            self.open_at = Some(if self.editor.is_some() { now } else { now + 0.35 });
+            self.pending = true;
             self.target = target;
         }
-        let Some(open_at) = self.open_at else { return };
-        if now < open_at {
-            ctx.request_repaint_after(Duration::from_secs_f64(open_at - now));
+        if !self.pending {
             return;
         }
         let same = self.editor.as_ref().map(|e| &e.path) == self.target.as_ref();
@@ -1575,10 +1574,15 @@ impl Explorer {
             self.leaving = Some(Leave::Switch);
             return;
         }
-        self.open_at = None;
+        self.pending = false;
         // Keep unsaved changes even when nothing is selected.
         if !same && !self.unsaved() {
+            let hidden = self.editor.is_none();
             self.editor = self.target.clone().and_then(Editor::open);
+            if hidden && self.editor.is_some() {
+                self.appeared = ctx.input(|i| i.time);
+            }
+            ctx.request_repaint();
         }
     }
 
@@ -1710,6 +1714,13 @@ impl eframe::App for Explorer {
             self.save_editor(false);
         }
 
+        // The pane appears on the first click of a double-click and moves the list, so the second click may
+        // land on the pane or on another item. It still means the file that was clicked first.
+        let second_click = ctx.input(|i| {
+            i.time - self.appeared < 0.5 && i.pointer.button_double_clicked(egui::PointerButton::Primary)
+        });
+        let first_click =
+            second_click.then(|| (self.tab.selected.clone(), self.tab.anchor.clone(), self.tab.cursor.clone()));
         let mut acts = Vec::new();
         let mut zones = Vec::new();
         if !asking && self.renaming.is_none() {
@@ -1773,7 +1784,19 @@ impl eframe::App for Explorer {
                 .size_range(200.0..=(width - 250.0).max(200.0))
                 .show(ui, |ui| editor.ui(ui))
                 .inner;
-            match click {
+            // Links in a document must not start programs or open files on this PC.
+            let web = |url: &str| ["https://", "http://", "mailto:"].iter().any(|s| url.starts_with(s));
+            for command in ctx.output_mut(|o| std::mem::take(&mut o.commands)) {
+                match command {
+                    egui::OutputCommand::OpenUrl(link) => {
+                        if web(&link.url) && !second_click {
+                            self.report(open_file(Path::new(&link.url)));
+                        }
+                    }
+                    other => ctx.output_mut(|o| o.commands.push(other)),
+                }
+            }
+            match click.filter(|_| !second_click) {
                 Some(Click::Save) => _ = self.save_editor(false),
                 Some(Click::Close) if self.unsaved() => self.leaving = Some(Leave::CloseEditor),
                 Some(Click::Close) => self.editor = None,
@@ -1791,6 +1814,14 @@ impl eframe::App for Explorer {
             drops.zones = zones.into_iter().filter(|_| ready).map(|(r, p)| (r * scale, p)).collect();
             // Search results have no single folder to drop into.
             drops.current = (ready && self.tab.search.is_none()).then(|| self.tab.dir.clone());
+        }
+        if let Some(before) = first_click {
+            (self.tab.selected, self.tab.anchor, self.tab.cursor) = before;
+            acts = vec![Act::Open];
+            // Keep keys such as Delete away from the text that was under the second click.
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
         }
         self.language_dialog(&ctx);
         self.rename_dialog(&ctx);
@@ -2019,6 +2050,28 @@ mod tests {
             });
             texts.collect::<Vec<_>>()
         };
+        // The pane opens at once, and a second click that lands on it still opens the file.
+        frame(&mut app, Modifiers::NONE, vec![]);
+        let pressed = |pos, pressed| {
+            let (button, modifiers) = (egui::PointerButton::Primary, Modifiers::NONE);
+            vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button, pressed, modifiers }]
+        };
+        let texts = frame(&mut app, Modifiers::NONE, vec![]);
+        let pos = egui::pos2(900.0, texts.iter().find(|t| t.0.ends_with("b.txt")).unwrap().1.y);
+        for down in [true, false] {
+            frame(&mut app, Modifiers::NONE, pressed(pos, down));
+        }
+        assert!(app.editor.as_ref().is_some_and(|e| e.path.ends_with("b.txt")));
+        // A missing file reports an error instead of starting a program.
+        fs::remove_file(dir.join("b.txt")).unwrap();
+        for down in [true, false] {
+            frame(&mut app, Modifiers::NONE, pressed(pos, down));
+        }
+        assert!(app.status.contains("error 2"), "{}", app.status);
+        assert!(app.tab.selected.contains(&dir.join("b.txt")) && ctx.memory(|m| m.focused()).is_none());
+        fs::write(dir.join("b.txt"), "b").unwrap();
+        app.sync();
+        app.tab.selected.clear();
         // Dialogs are drawn on top, so click the last of several identical labels.
         let mut click = |app: &mut Explorer, label: &str| {
             for _ in 0..8 {
