@@ -2,12 +2,13 @@
 
 A file explorer for 64-bit Windows, written in Rust with [egui](https://github.com/emilk/egui). This is a personal project and is not affiliated with Microsoft.
 
-The app's interface is currently in Korean.
+The interface is available in English, Korean, Japanese, Simplified Chinese and Spanish.
 
 ## Download
 
 1. Get `rust-file-explorer-…-x64.zip` from [Releases](https://github.com/kairyu1207/file-explorer-rust-based/releases/latest).
-2. Extract it and run `파일 탐색기.exe` ("File Explorer" in Korean). There is nothing to install.
+2. Extract it and run `rust-explorer.exe`. There is nothing to install.
+3. Choose your language the first time it starts. You can change it later under **Language** in the toolbar.
 
 The exe is not code-signed, so Windows may show a "Windows protected your PC" warning the first time. If you trust the file, choose **More info → Run anyway**. Otherwise, build it yourself as described below.
 

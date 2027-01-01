@@ -1,5 +1,6 @@
 //! Right-hand pane for viewing and editing the selected text file.
 
+use crate::lang::{t, tf};
 use eframe::egui::{self, Color32, text::LayoutJob};
 use egui_extras::syntax_highlighting::{CodeTheme, TokenType, highlight};
 use std::{fs, io::Write, os::windows::fs::MetadataExt, path::PathBuf, ptr::null, ptr::null_mut};
@@ -50,7 +51,7 @@ fn encode(text: &str, encoding: Encoding) -> Result<Vec<u8>, String> {
         Encoding::Utf16Le => "\u{FEFF}".encode_utf16().chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect(),
         Encoding::Utf16Be => "\u{FEFF}".encode_utf16().chain(text.encode_utf16()).flat_map(u16::to_be_bytes).collect(),
         Encoding::Cp949 => to_cp949(text)
-            .ok_or("이 파일의 인코딩(CP949)으로 저장할 수 없는 글자가 있습니다 (예: 이모지)")?,
+            .ok_or(t("The text has characters that this file's encoding (CP949) cannot store, such as emoji"))?,
     })
 }
 
@@ -176,7 +177,7 @@ impl Editor {
             file.write_all(&bytes)?;
             file.set_len(bytes.len() as u64)
         };
-        write().map_err(|e| format!("저장하지 못했습니다: {e}"))?;
+        write().map_err(|e| tf("Could not save: {}", &[&e]))?;
         self.disk = bytes;
         self.saved = self.text.clone();
         Ok(true)
@@ -187,11 +188,11 @@ impl Editor {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("✕").on_hover_text("닫기").clicked() {
+                if ui.button("✕").on_hover_text(t("Close")).clicked() {
                     click = Some(Click::Close);
                 }
                 let dirty = self.dirty();
-                let save = egui::Button::new("저장").frame_when_inactive(dirty);
+                let save = egui::Button::new(t("Save")).frame_when_inactive(dirty);
                 if ui.add_enabled(dirty, save).on_hover_text("Ctrl+S").clicked() {
                     click = Some(Click::Save);
                 }

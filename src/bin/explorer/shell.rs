@@ -191,7 +191,12 @@ fn clean_label(raw: &str) -> String {
 
 fn is_extract(label: &str) -> bool {
     let label = label.to_lowercase();
-    ["풀기", "풀어", "압축 해제", "extract", "unzip", "decompress", "unpack"].iter().any(|w| label.contains(w))
+    // Archive programs use their own language, whatever the language of this app is.
+    const WORDS: [&str; 17] = [
+        "extract", "unzip", "decompress", "unpack", "풀기", "풀어", "압축 해제", "解凍", "展開", "解压", "提取",
+        "解壓", "擷取", "extraer", "descomprimir", "extraire", "entpacken",
+    ];
+    WORDS.iter().any(|w| label.contains(w))
 }
 
 // ---------- Thumbnails ----------
@@ -521,6 +526,7 @@ mod tests {
         assert_eq!(clean_label("Extract &Here"), "Extract Here");
         assert_eq!(clean_label("R&&D"), "R&D");
         assert!(is_extract("Extract to \"a\\\"") && is_extract("알아서 풀기"));
+        assert!(is_extract("ここに解凍") && is_extract("解压到当前文件夹") && is_extract("Extraer aquí"));
         assert!(!is_extract("압축하기") && !is_extract("속성"));
     }
 

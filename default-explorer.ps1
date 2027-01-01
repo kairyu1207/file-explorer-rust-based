@@ -7,7 +7,13 @@ $verb = 'rust-explorer'
 $saved = 'rust-explorer.previous'
 $winE = 'CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}'
 $dir = "$env:LOCALAPPDATA\Programs\rust-explorer"
-$exe = "$dir\파일 탐색기.exe"
+$exe = "$dir\rust-explorer.exe"
+$labels = @{
+    ko = '파일 탐색기(Rust)로 열기'; ja = 'ファイル エクスプローラー (Rust) で開く'
+    zh = '用文件资源管理器 (Rust) 打开'; es = 'Abrir con el explorador de archivos (Rust)'
+}
+$label = $labels[(Get-UICulture).TwoLetterISOLanguageName]
+if (-not $label) { $label = 'Open with File Explorer (Rust)' }
 $classes = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Classes')
 
 function Set-Command($path, $command) {
@@ -17,8 +23,9 @@ function Set-Command($path, $command) {
 }
 
 if ($Uninstall) {
+    # Releases before 0.2.0 used the Korean exe name.
     # The app saves its settings when it closes, and a running exe cannot be deleted.
-    if (Get-Process '파일 탐색기' -ErrorAction SilentlyContinue) {
+    if (Get-Process 'rust-explorer', '파일 탐색기' -ErrorAction SilentlyContinue) {
         throw 'Close every explorer window of this app, then run this again. Nothing was changed.'
     }
     $Undo = $true
@@ -36,26 +43,28 @@ if ($Undo) {
         $shell.DeleteSubKeyTree($verb, $false)
     }
     $key = $classes.OpenSubKey("$winE\shell\opennewwindow\command")
-    if ($key -and $key.GetValue('') -eq "`"$exe`"") { $classes.DeleteSubKeyTree($winE) }
+    if ($key -and $key.GetValue('').Contains("$dir\")) { $classes.DeleteSubKeyTree($winE) }
 }
 else {
-    # Next to this script in a release, in dist in the source tree.
-    $source = "$PSScriptRoot\파일 탐색기.exe"
-    if (-not (Test-Path -LiteralPath $source)) { $source = "$PSScriptRoot\dist\파일 탐색기.exe" }
+    # Next to this script in a release, in target in the source tree.
+    $source = "$PSScriptRoot\rust-explorer.exe"
+    if (-not (Test-Path -LiteralPath $source)) { $source = "$PSScriptRoot\target\release\explorer.exe" }
     if (-not (Test-Path -LiteralPath $source)) { throw "File not found: $source" }
     $key = $classes.OpenSubKey("$winE\shell\opennewwindow\command")
-    if ($key -and $key.GetValue('') -ne "`"$exe`"") { throw 'Stopped: Win+E is already assigned to another program.' }
+    if ($key -and -not $key.GetValue('').Contains("$dir\")) { throw 'Stopped: Win+E is already assigned to another program.' }
 
     # A running exe cannot be overwritten, but it can be renamed.
     New-Item -ItemType Directory -Force $dir | Out-Null
     Get-ChildItem $dir -Filter *.old | Remove-Item -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $exe) { Move-Item -LiteralPath $exe "$exe.$([guid]::NewGuid()).old" }
+    foreach ($old in Get-ChildItem -LiteralPath $dir -Filter *.exe) {
+        Move-Item -LiteralPath $old.FullName "$($old.FullName).$([guid]::NewGuid()).old"
+    }
     Copy-Item -LiteralPath $source $exe
 
     foreach ($class in 'Directory', 'Drive') {
         # Keep the original "open" verb and make the new one the default.
         $null = Set-Command "$class\shell\$verb" "`"$exe`" `"%1`""
-        $classes.CreateSubKey("$class\shell\$verb").SetValue('', '파일 탐색기(Rust)로 열기')
+        $classes.CreateSubKey("$class\shell\$verb").SetValue('', $label)
         $shell = $classes.CreateSubKey("$class\shell")
         $previous = $shell.GetValue('')
         if ($null -ne $previous -and $previous -ne $verb) { $shell.SetValue($saved, $previous) }

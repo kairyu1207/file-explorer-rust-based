@@ -21,7 +21,7 @@ $meta = & $cargo metadata --format-version 1 --locked --filter-platform x86_64-p
 $stage = "$PSScriptRoot\target\dist\zip"
 if (Test-Path $stage) { Remove-Item -Recurse $stage }
 New-Item -ItemType Directory $stage | Out-Null
-Copy-Item $exe "$stage\파일 탐색기.exe"
+Copy-Item $exe "$stage\rust-explorer.exe"
 Copy-Item LICENSE, default-explorer.ps1, set-default.cmd, undo-default.cmd, uninstall.cmd $stage
 
 # The library licenses require their notices to ship with the exe.
