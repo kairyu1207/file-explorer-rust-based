@@ -1,4 +1,4 @@
-// 탐색기와 작업 표시줄에 보이는 exe 아이콘. .res는 assets/make-icons.ps1이 만든다.
+// Exe icon shown in Explorer and on the taskbar. assets/make-icons.ps1 generates the .res.
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     println!("cargo:rustc-link-arg-bins={dir}\\assets\\explorer.res");

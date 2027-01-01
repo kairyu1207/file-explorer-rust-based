@@ -1,4 +1,4 @@
-//! 윈도우 셸(COM) 호출: 압축 프로그램 메뉴, 미리보기 그림, 끌어다 놓기.
+//! Windows shell (COM) calls: archive program menus, thumbnails, drag and drop.
 
 use eframe::egui::{self, Color32, ColorImage, TextureHandle};
 use std::{
@@ -24,30 +24,30 @@ use windows::{
     core::{GUID, HSTRING, Interface, PCSTR, PCWSTR, PWSTR, Ref, Result, implement},
 };
 
-/// 여러 파일을 한꺼번에 다루는 셸 개체(우클릭 메뉴, 끌기 데이터)를 얻는다.
+/// Gets a shell object covering several files, such as their context menu or drag data.
 fn handler<T: Interface>(paths: &[PathBuf], id: &GUID) -> Result<T> {
     struct Pidl(*mut ITEMIDLIST);
     impl Drop for Pidl {
         fn drop(&mut self) {
-            // SAFETY: SHParseDisplayName이 준 포인터이고 한 번만 해제한다.
+            // SAFETY: the pointer came from SHParseDisplayName and is freed only once.
             unsafe { ILFree(Some(self.0)) }
         }
     }
     let mut pidls = Vec::new();
     for path in paths {
         let mut pidl = std::ptr::null_mut();
-        // SAFETY: 이름은 NUL로 끝나고, 성공했을 때만 pidl을 쓴다.
+        // SAFETY: the name is NUL-terminated, and pidl is used only on success.
         unsafe { SHParseDisplayName(&HSTRING::from(path.as_os_str()), None, &mut pidl, 0, None)? };
         pidls.push(Pidl(pidl));
     }
     let list: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| p.0 as _).collect();
-    // SAFETY: list의 포인터는 pidls가 살아 있는 동안 유효하다.
+    // SAFETY: the pointers in list are valid while pidls is alive.
     unsafe { SHCreateShellItemArrayFromIDLists(&list)?.BindToHandler(None, id) }
 }
 
-// ---------- 압축 풀기 ----------
+// ---------- Archive extraction ----------
 
-/// 여는 데 시간이 걸리는 우클릭 메뉴를 압축 파일에만 불러온다.
+/// The context menu is slow to open, so it is loaded only for archives.
 pub fn is_archive(path: &Path) -> bool {
     const ARCHIVES: [&str; 22] = [
         "zip", "7z", "rar", "alz", "egg", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "zst",
@@ -57,10 +57,10 @@ pub fn is_archive(path: &Path) -> bool {
     ARCHIVES.contains(&extension.as_str())
 }
 
-/// 설치된 압축 프로그램이 윈도우 우클릭 메뉴에 등록한 압축 풀기 항목.
-/// 처음 불러올 때는 몇 초 걸릴 수 있어 따로 만든 스레드가 메뉴를 갖고 있는다.
+/// Extraction items that installed archive programs add to the Windows context menu.
+/// The first load can take seconds, so a separate thread owns the menu.
 pub struct Extract {
-    /// 아직 불러오는 중이면 None.
+    /// None while loading.
     pub items: Option<Vec<(String, u32)>>,
     rx: mpsc::Receiver<Vec<(String, u32)>>,
     run: mpsc::Sender<(u32, mpsc::Sender<std::result::Result<(), String>>)>,
@@ -72,12 +72,12 @@ impl Extract {
         let (run, runs) = mpsc::channel::<(u32, mpsc::Sender<_>)>();
         let (ctx, owner) = (ctx.clone(), hwnd.0 as isize);
         std::thread::spawn(move || {
-            // SAFETY: 이 스레드의 첫 COM 호출이다.
+            // SAFETY: the first COM call on this thread.
             _ = unsafe { OleInitialize(None) };
             let menu = ExtractMenu::load(&paths);
             _ = tx.send(menu.as_ref().map(|m| m.items.clone()).unwrap_or_default());
             ctx.request_repaint();
-            // 메뉴에서 고르지 않고 Extract가 사라지면 recv가 실패해 스레드가 끝난다.
+            // If Extract is dropped without a choice, recv fails and the thread ends.
             if let (Ok(menu), Ok((id, done))) = (menu, runs.recv()) {
                 let dir = paths[0].parent().unwrap_or(Path::new(""));
                 _ = done.send(menu.run(HWND(owner as _), id, dir).map_err(|e| e.message()));
@@ -93,7 +93,7 @@ impl Extract {
         }
     }
 
-    /// 끝나면 결과를 done으로 보낸다.
+    /// Sends the result to done when finished.
     pub fn run(self, id: u32, done: mpsc::Sender<std::result::Result<(), String>>) {
         _ = self.run.send((id, done));
     }
@@ -107,7 +107,7 @@ struct ExtractMenu {
 
 impl Drop for ExtractMenu {
     fn drop(&mut self) {
-        // SAFETY: load에서 만든 메뉴이고 한 번만 해제한다.
+        // SAFETY: the menu was created in load and is destroyed only once.
         _ = unsafe { DestroyMenu(self.handle) };
     }
 }
@@ -117,16 +117,16 @@ const FIRST_ID: u32 = 1;
 impl ExtractMenu {
     fn load(paths: &[PathBuf]) -> Result<Self> {
         let menu: IContextMenu = handler(paths, &BHID_SFUIObject)?;
-        // SAFETY: 새 메뉴의 소유권은 바로 Self로 넘어간다.
+        // SAFETY: ownership of the new menu passes straight to Self.
         let mut this = Self { menu, handle: unsafe { CreatePopupMenu()? }, items: Vec::new() };
-        // SAFETY: 방금 만든 메뉴에 항목을 채운다.
+        // SAFETY: fills the menu that was just created.
         unsafe { this.menu.QueryContextMenu(this.handle, 0, FIRST_ID, 0x7FFF, CMF_NORMAL).ok()? };
         this.collect(this.handle);
         Ok(this)
     }
 
     fn collect(&mut self, menu: HMENU) {
-        // SAFETY: menu는 self.handle이거나 그 하위 메뉴이고, 글자 버퍼의 길이를 함께 넘긴다.
+        // SAFETY: menu is self.handle or one of its submenus, and the length of the text buffer is passed along.
         unsafe {
             for i in 0..GetMenuItemCount(Some(menu)).max(0) as u32 {
                 let mut text = [0u16; 512];
@@ -141,7 +141,7 @@ impl ExtractMenu {
                     continue;
                 }
                 if !info.hSubMenu.is_invalid() {
-                    // 7-Zip처럼 하위 메뉴를 펼칠 때 항목을 채우는 프로그램이 있다.
+                    // Some programs, such as 7-Zip, fill a submenu only when it opens.
                     if let Ok(menu2) = self.menu.cast::<IContextMenu2>() {
                         let (w, l) = (WPARAM(info.hSubMenu.0 as usize), LPARAM(i as isize));
                         _ = menu2.HandleMenuMsg(WM_INITMENUPOPUP, w, l);
@@ -151,7 +151,7 @@ impl ExtractMenu {
                 }
                 let label = clean_label(&String::from_utf16_lossy(&text[..info.cch as usize]));
                 let enabled = info.fState.0 & MFS_DISABLED.0 == 0;
-                // 반디집은 사용자와 PC 양쪽에 등록되어 같은 항목이 두 번 나온다.
+                // Bandizip registers for both the user and the machine, so its items appear twice.
                 let new = self.items.iter().all(|i| i.0 != label);
                 if enabled && new && info.wID >= FIRST_ID && is_extract(&label) {
                     self.items.push((label, info.wID));
@@ -165,7 +165,7 @@ impl ExtractMenu {
         let verb = (id - FIRST_ID) as usize;
         let info = CMINVOKECOMMANDINFOEX {
             cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-            fMask: SEE_MASK_UNICODE, // CMIC_MASK_UNICODE와 같은 값
+            fMask: SEE_MASK_UNICODE, // same value as CMIC_MASK_UNICODE
             hwnd,
             lpVerb: PCSTR(verb as _),
             lpVerbW: PCWSTR(verb as _),
@@ -173,12 +173,12 @@ impl ExtractMenu {
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        // SAFETY: cbSize로 확장 구조체임을 알리고, 문자열은 호출이 끝날 때까지 살아 있다.
+        // SAFETY: cbSize marks the extended struct, and the strings outlive the call.
         unsafe { self.menu.InvokeCommand(&info as *const _ as _) }
     }
 }
 
-/// "여기에 풀기(&X)\tCtrl+E" → "여기에 풀기"
+/// "Extract Here(&X)\tCtrl+E" → "Extract Here"
 fn clean_label(raw: &str) -> String {
     let mut text = raw.split('\t').next().unwrap_or_default().to_owned();
     if let Some(at) = text.find("(&")
@@ -194,21 +194,21 @@ fn is_extract(label: &str) -> bool {
     ["풀기", "풀어", "압축 해제", "extract", "unzip", "decompress", "unpack"].iter().any(|w| label.contains(w))
 }
 
-// ---------- 미리보기 그림 ----------
+// ---------- Thumbnails ----------
 
 const MAX_THUMBS: usize = 300;
 
-/// (경로, 수정 시각, 픽셀 크기). 내용이 바뀐 파일은 수정 시각이 달라 새로 읽는다.
+/// (path, modified time, size in pixels). A changed file has a new modified time and is read again.
 pub type ThumbKey = (PathBuf, u64, i32);
 
-/// (읽을 파일, 읽는 중인 파일)
+/// (files to read, files being read)
 type Queue = Arc<(Mutex<(Vec<ThumbKey>, HashSet<ThumbKey>)>, Condvar)>;
 
 pub struct Thumbs {
-    /// 지금 화면에 필요한 그림만 들어 있다. 스크롤해서 지나간 파일은 읽지 않는다.
+    /// Holds only what the screen needs now. Files scrolled past are not read.
     queue: Queue,
     rx: mpsc::Receiver<(ThumbKey, Option<ColorImage>)>,
-    /// 그림을 만들 수 없는 파일이면 None.
+    /// None if no image can be made for the file.
     cache: HashMap<ThumbKey, Option<TextureHandle>>,
 }
 
@@ -219,7 +219,7 @@ impl Thumbs {
         for _ in 0..3 {
             let (queue, tx, ctx) = (queue.clone(), tx.clone(), ctx.clone());
             std::thread::spawn(move || {
-                // SAFETY: 이 스레드의 첫 COM 호출이다. 스레드는 프로그램이 끝날 때까지 산다.
+                // SAFETY: the first COM call on this thread, which lives until the program ends.
                 _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
                 loop {
                     let key = {
@@ -246,7 +246,7 @@ impl Thumbs {
         Self { queue, rx, cache: HashMap::new() }
     }
 
-    /// 보이는 파일의 그림을 요청하고, 준비된 그림을 받는다.
+    /// Requests images for visible files and collects finished ones.
     pub fn update(&mut self, ctx: &egui::Context, visible: Vec<ThumbKey>) {
         for (key, image) in self.rx.try_iter() {
             let texture = image.map(|i| ctx.load_texture("thumbnail", i, Default::default()));
@@ -257,7 +257,7 @@ impl Thumbs {
             self.cache.retain(|key, _| keep.contains(key));
         }
         let mut queue = self.queue.0.lock().unwrap();
-        // 뒤에서부터 꺼내므로 뒤집어야 화면 위쪽이 먼저 나온다.
+        // Taken from the back, so reverse the list to load the top of the screen first.
         let missing = |k: &ThumbKey| !self.cache.contains_key(k) && !queue.1.contains(k);
         let wanted: Vec<_> = visible.into_iter().rev().filter(missing).collect();
         let any = !wanted.is_empty();
@@ -268,24 +268,24 @@ impl Thumbs {
         }
     }
 
-    /// 맞는 크기가 아직 없으면 다른 크기라도 돌려줘서, 확대할 때 그림이 깜빡이지 않게 한다.
+    /// Falls back to another size until the right one is ready, so images do not flicker while zooming.
     pub fn get(&self, key: &ThumbKey) -> Option<&TextureHandle> {
         let sizes = [key.2, 256, 96, 32];
         sizes.iter().find_map(|&px| self.cache.get(&(key.0.clone(), key.1, px))?.as_ref())
     }
 }
 
-/// 사진·동영상은 내용, 나머지는 파일 아이콘. 탐색기와 같은 그림이다.
+/// Contents for pictures and videos, the file icon for the rest. The same images as Windows Explorer.
 fn thumbnail(path: &Path, pixels: i32) -> Result<ColorImage> {
     struct Bitmap(HBITMAP);
     impl Drop for Bitmap {
         fn drop(&mut self) {
-            // SAFETY: GetImage가 소유권을 넘긴 비트맵이고 한 번만 해제한다.
+            // SAFETY: GetImage passed on ownership of the bitmap, and it is deleted only once.
             _ = unsafe { DeleteObject(self.0.into()) };
         }
     }
     let size = SIZE { cx: pixels, cy: pixels };
-    // SAFETY: 버퍼 크기는 비트맵에서 읽은 너비와 높이로 정하고, DC는 바로 해제한다.
+    // SAFETY: the buffer is sized from the bitmap's own width and height, and the DC is released right away.
     unsafe {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
@@ -298,7 +298,7 @@ fn thumbnail(path: &Path, pixels: i32) -> Result<ColorImage> {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: width,
-                biHeight: -height, // 위에서 아래로
+                biHeight: -height, // top to bottom
                 biPlanes: 1,
                 biBitCount: 32,
                 ..Default::default()
@@ -319,7 +319,7 @@ fn thumbnail(path: &Path, pixels: i32) -> Result<ColorImage> {
         if lines == 0 {
             return Err(windows::core::Error::from_thread());
         }
-        // 투명도가 없는 그림은 알파가 모두 0으로 온다.
+        // Images without transparency arrive with every alpha set to 0.
         let opaque = pixels.iter().all(|p| p[3] == 0);
         let color = |&[b, g, r, a]: &[u8; 4]| {
             Color32::from_rgba_premultiplied(r, g, b, if opaque { 255 } else { a })
@@ -328,7 +328,7 @@ fn thumbnail(path: &Path, pixels: i32) -> Result<ColorImage> {
     }
 }
 
-// ---------- 끌어다 놓기 ----------
+// ---------- Drag and drop ----------
 
 pub struct Dropped {
     pub paths: Vec<PathBuf>,
@@ -336,20 +336,20 @@ pub struct Dropped {
     pub moving: bool,
 }
 
-/// 화면과 윈도우의 끌어다 놓기 처리기가 함께 쓰는 상태.
+/// State shared by the UI and the Windows drop handler.
 #[derive(Default)]
 pub struct DropState {
-    /// 파일을 놓을 수 있는 폴더들의 위치 (창 안쪽 픽셀).
+    /// Where the folders that accept drops are (pixels inside the window).
     pub zones: Vec<(egui::Rect, PathBuf)>,
-    /// 폴더가 아닌 곳에 놓으면 가는 곳.
+    /// Destination for drops outside any folder.
     pub current: Option<PathBuf>,
     pub hover: Option<PathBuf>,
     pub dropped: Vec<Dropped>,
 }
 
-/// 복사(false)와 이동(true) 중 무엇을 할지. 탐색기처럼 같은 드라이브면 이동한다. 할 일이 없으면 None.
+/// Copy (false) or move (true). Moves within a drive, like Windows Explorer. None if there is nothing to do.
 fn choose(paths: &[PathBuf], to: &Path, keys: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT) -> Option<bool> {
-    // 폴더를 자기 자신이나 자기 안으로 옮길 수 없다.
+    // A folder cannot be moved into itself.
     if paths.is_empty() || paths.iter().any(|p| to.starts_with(p)) {
         return None;
     }
@@ -379,7 +379,7 @@ fn dropped_paths(data: &IDataObject) -> Vec<PathBuf> {
         lindex: -1,
         tymed: TYMED_HGLOBAL.0 as u32,
     };
-    // SAFETY: CF_HDROP으로 받은 전역 메모리는 HDROP이고, 다 읽은 뒤 해제한다.
+    // SAFETY: global memory received as CF_HDROP is an HDROP, and it is released after reading.
     unsafe {
         let Ok(mut medium) = data.GetData(&format) else { return Vec::new() };
         let drop = HDROP(medium.u.hGlobal.0);
@@ -406,7 +406,7 @@ struct Target {
 impl Target {
     fn find(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, allowed: DROPEFFECT) -> Option<(PathBuf, bool)> {
         let mut point = POINT { x: pt.x, y: pt.y };
-        // SAFETY: 창이 살아 있는 동안만 불린다.
+        // SAFETY: called only while the window is alive.
         _ = unsafe { ScreenToClient(self.hwnd, &mut point) };
         let pos = egui::pos2(point.x as f32, point.y as f32);
         let mut state = self.state.lock().unwrap();
@@ -423,7 +423,7 @@ impl Target {
         found
     }
 
-    /// SAFETY: effect는 OLE가 넘긴 유효한 포인터여야 한다.
+    /// SAFETY: effect must be a valid pointer passed by OLE.
     unsafe fn show(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) {
         unsafe {
             *effect = match self.find(keys, pt, *effect) {
@@ -438,13 +438,13 @@ impl Target {
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, data: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         *self.paths.lock().unwrap() = data.as_ref().map(dropped_paths).unwrap_or_default();
-        // SAFETY: OLE가 넘긴 포인터다.
+        // SAFETY: the pointer came from OLE.
         unsafe { self.show(keys, pt, effect) };
         Ok(())
     }
 
     fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        // SAFETY: OLE가 넘긴 포인터다.
+        // SAFETY: the pointer came from OLE.
         unsafe { self.show(keys, pt, effect) };
         Ok(())
     }
@@ -457,16 +457,16 @@ impl IDropTarget_Impl for Target_Impl {
 
     fn Drop(&self, data: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         *self.paths.lock().unwrap() = data.as_ref().map(dropped_paths).unwrap_or_default();
-        // SAFETY: OLE가 넘긴 포인터다.
+        // SAFETY: the pointer came from OLE.
         let found = self.find(keys, pt, unsafe { *effect });
         let moving = found.as_ref().is_some_and(|f| f.1);
-        // 이동은 우리가 끝내므로 MOVE라고 답하면 안 된다. 그러면 보낸 쪽이 원본을 지운다.
+        // We finish moves ourselves, so never answer MOVE: the source would then delete the originals.
         let answer = if found.is_some() && !moving { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
-        // SAFETY: OLE가 넘긴 포인터다.
+        // SAFETY: the pointer came from OLE.
         unsafe { *effect = answer };
         let paths = std::mem::take(&mut *self.paths.lock().unwrap());
         if let Some((to, moving)) = found {
-            // 압축 프로그램은 끌어온 파일을 임시 폴더에 풀고, 여기서 돌아가면 바로 지우기도 한다.
+            // Archive programs extract dragged files to a temp folder and may delete them as soon as this returns.
             if paths.iter().any(|p| p.starts_with(std::env::temp_dir())) {
                 let (func, flags) = crate::transfer_flags(&paths, &to, moving);
                 _ = crate::shell_op(self.hwnd.0 as isize, func, &paths, Some(&to), flags);
@@ -480,25 +480,25 @@ impl IDropTarget_Impl for Target_Impl {
     }
 }
 
-/// UI 스레드에서 한 번 부른다.
+/// Call once, on the UI thread.
 pub fn accept_drops(hwnd: HWND, ctx: &egui::Context, state: &Arc<Mutex<DropState>>) -> Result<()> {
     let target: IDropTarget =
         Target { hwnd, ctx: ctx.clone(), state: state.clone(), paths: Default::default() }.into();
-    // SAFETY: 창을 만든 스레드에서 부르고, 등록하면 OLE가 target의 참조를 갖는다.
+    // SAFETY: called on the thread that created the window. OLE holds a reference to target once registered.
     unsafe {
         OleInitialize(None)?;
         RegisterDragDrop(hwnd, &target)
     }
 }
 
-/// 파일을 끌기 시작한다. 놓거나 취소할 때까지 돌아오지 않는다.
+/// Starts dragging files. Returns only after they are dropped or the drag is cancelled.
 pub fn drag(hwnd: HWND, paths: &[PathBuf]) -> Result<()> {
     let data: IDataObject = handler(paths, &BHID_DataObject)?;
     let effects = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-    // SAFETY: UI 스레드에서 부르고 data는 끝날 때까지 살아 있다.
+    // SAFETY: called on the UI thread, and data lives until the end.
     unsafe {
         let result = SHDoDragDrop(Some(hwnd), &data, None, effects);
-        // 단추를 뗀 것을 OLE가 가져가서, 알려 주지 않으면 화면은 계속 누른 줄 안다.
+        // OLE consumes the button release, so without this the UI would think it is still pressed.
         _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(0));
         result.map(|_| ())
     }
@@ -537,7 +537,7 @@ mod tests {
         assert_eq!(to("C:\\b", MK_CONTROL, both), Some(false));
         assert_eq!(to("C:\\b", none, DROPEFFECT_COPY), Some(false));
         assert_eq!(to("C:\\b", none, DROPEFFECT_LINK), None);
-        assert_eq!(to("C:\\a", none, both), None); // 제자리
+        assert_eq!(to("C:\\a", none, both), None); // already there
         assert_eq!(to("C:\\a", MK_CONTROL, both), Some(false));
         let folder = [PathBuf::from("C:\\a")];
         assert_eq!(choose(&folder, Path::new("C:\\a\\b"), none, both), None);
@@ -546,14 +546,14 @@ mod tests {
 
     #[test]
     fn shell_gives_thumbnails_and_drag_data() {
-        // SAFETY: 시험 스레드의 첫 COM 호출이다.
+        // SAFETY: the first COM call on the test thread.
         _ = unsafe { OleInitialize(None) };
         let dir = temp("thumb");
         let red = dir.join("빨강.png");
         fs::write(&red, include_bytes!("../../../assets/explorer.png")).unwrap();
         let image = thumbnail(&red, 96).unwrap();
         assert!(image.width() > 16 && image.height() > 16, "{:?}", image.resolution());
-        assert!(image.pixels().iter().any(|p| p.r() > 200 && p.b() < 120), "노란 폴더 그림");
+        assert!(image.pixels().iter().any(|p| p.r() > 200 && p.b() < 120), "yellow folder");
         assert!(thumbnail(&dir.join("없음.png"), 96).is_err());
 
         let paths = [red, dir.clone()];
@@ -564,7 +564,7 @@ mod tests {
 
     #[test]
     fn dropping_moves_or_copies_and_never_lets_the_source_delete() {
-        // SAFETY: 시험 스레드의 첫 COM 호출이다.
+        // SAFETY: the first COM call on the test thread.
         _ = unsafe { OleInitialize(None) };
         let dir = temp("drop");
         let (left, right) = (dir.join("왼쪽"), dir.join("오른쪽"));
@@ -588,7 +588,7 @@ mod tests {
         let drop = |x, keys| {
             let (at, all) = (POINTL { x, y: 5 }, DROPEFFECT_COPY | DROPEFFECT_MOVE);
             let (mut shown, mut done) = (all, all);
-            // SAFETY: 모두 지역 변수를 가리킨다.
+            // SAFETY: everything points to local variables.
             unsafe {
                 target.DragEnter(&data, keys, at, &mut shown).unwrap();
                 target.Drop(&data, keys, at, &mut done).unwrap();
@@ -596,7 +596,7 @@ mod tests {
             (shown, done)
         };
         let none = MODIFIERKEYS_FLAGS(0);
-        assert_eq!(drop(15, none), (DROPEFFECT_NONE, DROPEFFECT_NONE)); // 놓을 곳이 아니다.
+        assert_eq!(drop(15, none), (DROPEFFECT_NONE, DROPEFFECT_NONE)); // not a drop target
         assert!(file.exists());
         assert_eq!(drop(5, MK_CONTROL), (DROPEFFECT_COPY, DROPEFFECT_COPY));
         assert!(file.exists() && left.join("a.txt").exists());
@@ -607,9 +607,9 @@ mod tests {
     }
     /// cargo test --release --bin explorer -- --ignored --nocapture archive
     #[test]
-    #[ignore = "설치된 압축 프로그램에 따라 결과가 다르다"]
+    #[ignore = "depends on the installed archive programs"]
     fn archive_menu_lists_installed_programs() {
-        // SAFETY: 시험 스레드의 첫 COM 호출이다.
+        // SAFETY: the first COM call on the test thread.
         _ = unsafe { OleInitialize(None) };
         let dir = temp("archive");
         let zip = dir.join("시험.zip");
@@ -619,18 +619,18 @@ mod tests {
         fs::remove_file(dir.join("안.txt")).unwrap();
         let start = std::time::Instant::now();
         let menu = ExtractMenu::load(&[zip.clone()]).unwrap();
-        println!("처음 {:?} {:?}", start.elapsed(), menu.items);
+        println!("first {:?} {:?}", start.elapsed(), menu.items);
         let start = std::time::Instant::now();
         ExtractMenu::load(&[zip]).unwrap();
-        println!("다음 {:?}", start.elapsed());
+        println!("next {:?}", start.elapsed());
         let here = menu.items.iter().find(|i| i.0.contains("여기에")).expect("여기에 풀기");
         menu.run(HWND::default(), here.1, &dir).unwrap();
         let start = std::time::Instant::now();
         while !dir.join("안.txt").exists() {
-            assert!(start.elapsed().as_secs() < 20, "압축이 풀리지 않음");
+            assert!(start.elapsed().as_secs() < 20, "archive was not extracted");
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        std::thread::sleep(std::time::Duration::from_secs(1)); // 압축 프로그램이 파일을 놓을 때까지
+        std::thread::sleep(std::time::Duration::from_secs(1)); // until the archive program lets go of the file
         fs::remove_dir_all(dir).unwrap();
     }
 }

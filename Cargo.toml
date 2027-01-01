@@ -1,7 +1,8 @@
 [package]
 name = "rust-desktop-tools"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "system_fonts"] }
@@ -20,7 +21,7 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows-core = "0.62.2" # implement 매크로가 이 이름으로 찾는다
+windows-core = "0.62.2" # the implement macro looks it up by this name
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Globalization",

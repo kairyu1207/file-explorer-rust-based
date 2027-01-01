@@ -45,11 +45,11 @@ use windows_sys::{
 const HIDDEN: u32 = 0x2;
 const DIRECTORY: u32 = 0x10;
 
-// ---------- Windows 호출 ----------
+// ---------- Windows calls ----------
 
 fn known_folder(id: &GUID) -> Option<PathBuf> {
     let mut raw = std::ptr::null_mut();
-    // SAFETY: 성공하면 raw는 NUL로 끝나는 문자열이고, 성패와 관계없이 CoTaskMemFree로 해제해야 한다.
+    // SAFETY: on success raw is a NUL-terminated string. It must be freed with CoTaskMemFree either way.
     unsafe {
         let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut raw) >= 0;
         let path = ok.then(|| {
@@ -62,7 +62,7 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
 }
 
 fn drives() -> Vec<PathBuf> {
-    // SAFETY: 인자가 없는 조회 함수다.
+    // SAFETY: a query without arguments.
     let mask = unsafe { GetLogicalDrives() };
     (0..26u8)
         .filter(|i| mask & (1 << i) != 0)
@@ -75,7 +75,7 @@ fn local_time(filetime: u64) -> String {
         dwLowDateTime: filetime as u32,
         dwHighDateTime: (filetime >> 32) as u32,
     };
-    // SAFETY: SYSTEMTIME은 정수만 있는 구조체이고, 포인터는 모두 지역 변수를 가리킨다.
+    // SAFETY: SYSTEMTIME holds only integers, and every pointer refers to a local variable.
     unsafe {
         let (mut utc, mut t): (SYSTEMTIME, SYSTEMTIME) = std::mem::zeroed();
         if FileTimeToSystemTime(&ft, &mut utc) == 0
@@ -92,7 +92,7 @@ fn local_time(filetime: u64) -> String {
 
 fn open_file(path: &Path) -> Result<(), String> {
     let (file, dir) = (wide(path), path.parent().map(wide));
-    // SAFETY: 문자열은 모두 NUL로 끝나고 호출이 끝날 때까지 살아 있다.
+    // SAFETY: every string is NUL-terminated and outlives the call.
     let code = unsafe {
         ShellExecuteW(
             GetActiveWindow(),
@@ -110,7 +110,7 @@ fn open_file(path: &Path) -> Result<(), String> {
     }
 }
 
-/// 윈도우 셸에 복사/이동/삭제를 맡긴다. 진행률, 덮어쓰기 확인, 휴지통은 셸이 처리한다.
+/// Lets the Windows shell copy, move or delete. It handles progress, overwrite prompts and the Recycle Bin.
 fn shell_op(
     owner: isize,
     func: u32,
@@ -118,7 +118,7 @@ fn shell_op(
     to: Option<&Path>,
     flags: u32,
 ) -> Result<(), String> {
-    // 상대 경로를 넘기면 FOF_ALLOWUNDO가 무시되어 휴지통을 거치지 않고 영구 삭제된다.
+    // With relative paths FOF_ALLOWUNDO is ignored, and files are deleted permanently instead of going to the Recycle Bin.
     if from.is_empty() || from.iter().any(|p| !p.is_absolute()) {
         return Err("잘못된 경로입니다".into());
     }
@@ -129,7 +129,7 @@ fn shell_op(
         w.push(0);
         w
     });
-    // SAFETY: 두 목록은 이중 NUL로 끝나고 호출이 끝날 때까지 살아 있다. 나머지 필드는 0이 유효하다.
+    // SAFETY: both lists end with a double NUL and outlive the call. Zero is valid for the remaining fields.
     let (code, aborted) = unsafe {
         let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
         op.hwnd = owner as _;
@@ -148,7 +148,7 @@ fn shell_op(
     }
 }
 
-/// 같은 폴더 안에서 복사하면 덮어쓰지 않고 사본을 만든다.
+/// Copying within the same folder creates a duplicate instead of overwriting.
 fn transfer_flags(paths: &[PathBuf], to: &Path, moving: bool) -> (u32, u32) {
     let same_dir = paths.iter().any(|p| p.parent() == Some(to));
     let rename = if same_dir && !moving { FOF_RENAMEONCOLLISION as u32 } else { 0 };
@@ -161,8 +161,8 @@ fn rename(old: &Path, name: &str) -> Result<(), String> {
         return Err("사용할 수 없는 이름입니다".into());
     }
     let (from, to) = (wide(old), wide(&old.with_file_name(name)));
-    // fs::rename은 같은 이름의 파일을 덮어쓰므로, 이미 있으면 실패하는 MoveFileW를 쓴다.
-    // SAFETY: 두 문자열 모두 NUL로 끝나고 호출이 끝날 때까지 살아 있다.
+    // fs::rename overwrites an existing file, so use MoveFileW, which fails instead.
+    // SAFETY: both strings are NUL-terminated and outlive the call.
     if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
         return Err(io::Error::last_os_error().to_string());
     }
@@ -184,13 +184,13 @@ fn new_folder(dir: &Path) -> io::Result<PathBuf> {
     }
 }
 
-// ---------- 목록 ----------
+// ---------- Listing ----------
 
 struct Entry {
     path: PathBuf,
     name: String,
     lower: String,
-    /// 검색 결과에서는 유형 대신 들어 있는 폴더.
+    /// In search results, the containing folder instead of the type.
     kind: String,
     is_dir: bool,
     size: u64,
@@ -208,7 +208,7 @@ enum SortKey {
 fn new_entry(item: &fs::DirEntry, meta: &fs::Metadata) -> Entry {
     let path = item.path();
     let name = item.file_name().to_string_lossy().into_owned();
-    // meta.is_dir()은 정션과 폴더 심볼릭 링크를 폴더로 보지 않는다.
+    // meta.is_dir() is false for junctions and directory symlinks.
     let is_dir = meta.file_attributes() & DIRECTORY != 0;
     let kind = if is_dir {
         "파일 폴더".into()
@@ -257,14 +257,14 @@ fn sort_entries(entries: &mut [Entry], (key, desc): (SortKey, bool)) {
     });
 }
 
-// ---------- PC 전체 검색 ----------
+// ---------- Whole-PC search ----------
 
-// shortcut: 결과가 이보다 많으면 멈춘다. 더 많은 결과가 필요하면 필터와 정렬을 UI 스레드 밖으로 옮길 것.
+// shortcut: stops at this many results. For more, move filtering and sorting off the UI thread.
 const MAX_RESULTS: usize = 50_000;
 
 struct Search {
     query: String,
-    /// 검색이 끝나면 None.
+    /// None once the search has finished.
     rx: Option<mpsc::Receiver<Entry>>,
     stop: Arc<AtomicBool>,
     denied: Arc<AtomicUsize>,
@@ -278,17 +278,17 @@ impl Drop for Search {
     }
 }
 
-/// 네트워크 드라이브와 CD를 뺀 로컬 드라이브.
+/// Local drives, without network drives and CDs.
 fn local_drives() -> Vec<PathBuf> {
     const REMOVABLE: u32 = 2;
     const FIXED: u32 = 3;
     let mut all = drives();
-    // SAFETY: 문자열은 NUL로 끝나고 호출이 끝날 때까지 살아 있다.
+    // SAFETY: the string is NUL-terminated and outlives the call.
     all.retain(|d| matches!(unsafe { GetDriveTypeW(wide(d).as_ptr()) }, REMOVABLE | FIXED));
     all
 }
 
-/// 이름에 needle(소문자)이 들어간 항목을 모두 보낸다. 열 수 없는 폴더는 denied에 센다.
+/// Sends every item whose name contains needle (lowercase). Folders that cannot be opened are counted in denied.
 fn walk(
     roots: Vec<PathBuf>,
     needle: &str,
@@ -296,7 +296,7 @@ fn walk(
     stop: &AtomicBool,
     denied: &AtomicUsize,
 ) {
-    // (읽을 폴더, 아직 끝나지 않은 폴더 수)
+    // (folders to read, number of unfinished folders)
     let queue = Mutex::new((roots.clone(), roots.len()));
     let wake = Condvar::new();
     let worker = || {
@@ -320,7 +320,7 @@ fn walk(
                     Ok(items) => {
                         for item in items.flatten() {
                             let Ok(meta) = item.metadata() else { continue };
-                            // 정션과 심볼릭 링크를 따라가면 같은 곳을 반복하거나 끝나지 않는다.
+                            // Following junctions and symlinks would repeat folders or never end.
                             if meta.file_attributes() & DIRECTORY != 0 && !meta.is_symlink() {
                                 subdirs.push(item.path());
                             }
@@ -374,7 +374,7 @@ impl Search {
     }
 }
 
-// ---------- 앱 ----------
+// ---------- App ----------
 
 enum Act {
     Go(PathBuf),
@@ -393,17 +393,17 @@ enum Act {
     NewTab(PathBuf),
     Tab(usize),
     CloseTab(usize),
-    /// 고른 파일을 다른 창이나 폴더로 끌기 시작한다.
+    /// Start dragging the selected files to another window or folder.
     Drag,
-    /// 고른 압축 파일의 압축 풀기 메뉴를 불러온다.
+    /// Load the extraction menu for the selected archives.
     LoadExtract,
     Extract(u32),
 }
 
-/// 저장하지 않은 내용을 어떻게 할지 물어본 뒤에 할 일.
+/// What to do after asking about unsaved changes.
 #[derive(Clone, Copy, PartialEq)]
 enum Leave {
-    /// 선택한 다른 파일을 연다.
+    /// Open the other file that was selected.
     Switch,
     CloseEditor,
     Quit,
@@ -415,9 +415,9 @@ enum Answer {
     Cancel,
 }
 
-/// 탭마다 따로 기억하는 것.
+/// State kept separately for each tab.
 struct Tab {
-    /// 있으면 entries는 현재 폴더가 아니라 검색 결과다.
+    /// If set, entries are search results rather than the current folder.
     search: Option<Search>,
     dir: PathBuf,
     history: Vec<PathBuf>,
@@ -426,7 +426,7 @@ struct Tab {
     filter: String,
     entries: Vec<Entry>,
     selected: HashSet<PathBuf>,
-    /// Shift 선택의 시작점과 키보드 커서.
+    /// Start of a Shift selection, and the keyboard cursor.
     anchor: Option<PathBuf>,
     cursor: Option<PathBuf>,
 }
@@ -464,13 +464,13 @@ enum Layout {
     Content,
     Tiles,
     Details,
-    /// 위에서 아래로 채우고 가로로 스크롤한다.
+    /// Fills top to bottom and scrolls horizontally.
     List,
     Small,
     Icons,
 }
 
-/// Ctrl+휠로 오가는 순서. 숫자는 그림 크기.
+/// Order for Ctrl+wheel. The number is the image size.
 const VIEWS: [(Layout, f32); 13] = [
     (Layout::Content, 32.0),
     (Layout::Tiles, 48.0),
@@ -487,7 +487,7 @@ const VIEWS: [(Layout, f32); 13] = [
     (Layout::Icons, 256.0),
 ];
 const DETAILS: usize = 2;
-/// 메뉴와 Ctrl+Shift+1~8의 순서. 탐색기와 같다.
+/// Order of the menu and of Ctrl+Shift+1 to 8, as in Windows Explorer.
 const VIEW_MENU: [(&str, usize); 8] = [
     ("아주 큰 아이콘", 12),
     ("큰 아이콘", 8),
@@ -499,46 +499,46 @@ const VIEW_MENU: [(&str, usize); 8] = [
     ("내용", 0),
 ];
 
-/// 자세히 보기의 줄 높이.
+/// Row height in the details view.
 const ROW: f32 = 22.0;
 
-/// 파일을 놓을 수 있는 폴더와 화면 위치.
+/// Folders that accept drops, and where they are on screen.
 type Zones = Vec<(egui::Rect, PathBuf)>;
 
 struct Explorer {
     hwnd: HWND,
-    /// 보고 있는 탭과 그 순서. others는 나머지 탭을 순서대로 담는다.
+    /// The visible tab and its position. others holds the remaining tabs in order.
     tab: Tab,
     at: usize,
     others: Vec<Tab>,
-    /// VIEWS의 위치.
+    /// Index into VIEWS.
     view: usize,
-    /// 아직 한 단계가 되지 않은 Ctrl+휠 움직임.
+    /// Ctrl+wheel movement that has not added up to a full step yet.
     wheel: f32,
-    /// 화면에 보이는 첫 항목. 보기를 바꿔도 보던 곳이 남게 한다.
+    /// First visible item, so that changing the view keeps the same place on screen.
     first: usize,
     thumbs: Option<Thumbs>,
-    /// 위아래, 좌우 방향키로 건너뛰는 개수. 0이면 그 방향으로 움직이지 않는다.
+    /// Items skipped by the vertical and horizontal arrow keys. 0 disables that direction.
     step: (usize, usize),
     extract: Option<Extract>,
     drops: Arc<Mutex<DropState>>,
-    /// 끌고 있는 파일이 올라가 있는 폴더.
+    /// Folder under the files being dragged.
     hover: Option<PathBuf>,
     editor: Option<Editor>,
-    /// 하나만 선택한 파일과, 그 파일을 열 시각(이미 처리했으면 None).
+    /// The only selected file, and when to open it (None once handled).
     target: Option<PathBuf>,
     open_at: Option<f64>,
     leaving: Option<Leave>,
-    /// 저장하려는 파일을 다른 프로그램이 바꿨다.
+    /// Another program changed the file that is being saved.
     conflict: bool,
     places: Vec<(&'static str, PathBuf)>,
     show_hidden: bool,
     sort: (SortKey, bool),
-    /// 커서가 보이게 스크롤한다.
+    /// Scroll until the cursor is visible.
     scroll: bool,
-    /// 이 줄이 맨 위에 오게 스크롤한다.
+    /// Scroll this row to the top.
     scroll_top: Option<usize>,
-    /// (경로, 잘라내기 여부)
+    /// (paths, whether they were cut)
     clip: Option<(Vec<PathBuf>, bool)>,
     renaming: Option<(PathBuf, String, bool)>,
     status: String,
@@ -552,7 +552,7 @@ fn clip_text(paths: &[PathBuf]) -> String {
     lines.join("\n")
 }
 
-/// 주소창이나 명령줄로 받은 경로. 윈도우가 "C:\"를 넘기면 \"가 따옴표로 읽혀 C:"가 된다.
+/// A path from the address bar or command line. When Windows passes "C:\", \" is read as a quote and it arrives as C:".
 fn typed_path(dir: &Path, text: &str) -> io::Result<PathBuf> {
     let mut text = text.trim().trim_matches('"').to_owned();
     if text.ends_with(':') {
@@ -635,7 +635,7 @@ impl Explorer {
         self.status.clear();
         self.scroll = true;
         self.sync();
-        // 다른 탭에서 정렬을 바꿨을 수 있다.
+        // The sort order may have changed in another tab.
         sort_entries(&mut self.tab.entries, self.sort);
     }
 
@@ -654,7 +654,7 @@ impl Explorer {
         }
     }
 
-    /// 왼쪽부터의 탭.
+    /// Tabs from left to right.
     fn tabs(&self) -> impl Iterator<Item = &Tab> {
         let (left, right) = self.others.split_at(self.at);
         left.iter().chain([&self.tab]).chain(right)
@@ -663,13 +663,13 @@ impl Explorer {
     fn set_view(&mut self, view: usize) {
         if view != self.view {
             self.view = view;
-            // 고른 파일이 있으면 그 파일이, 없으면 보던 곳이 화면에 남는다.
+            // Keep the selected file on screen, or the current place if nothing is selected.
             self.scroll = !self.tab.selected.is_empty();
             self.scroll_top = (!self.scroll).then_some(self.first);
         }
     }
 
-    /// Ctrl+휠 한 칸에 보기를 한 단계 바꾼다.
+    /// One notch of Ctrl+wheel changes the view by one step.
     fn zoom(&mut self, ctx: &egui::Context) {
         ctx.input(|i| {
             for event in &i.events {
@@ -688,8 +688,8 @@ impl Explorer {
         self.set_view((self.view as f32 + steps).clamp(0.0, (VIEWS.len() - 1) as f32) as usize);
     }
 
-    /// 성공했을 때만 현재 폴더를 바꾼다.
-    // shortcut: UI 스레드에서 읽으므로 응답 없는 네트워크 폴더에서는 창이 멈춘다. 그런 폴더를 자주 쓰면 스레드로 옮길 것.
+    /// Changes the current folder only on success.
+    // shortcut: reads on the UI thread, so an unresponsive network folder freezes the window. Move to a thread if that matters.
     fn load(&mut self, dir: PathBuf) -> bool {
         match list_dir(&dir, self.show_hidden) {
             Ok(mut entries) => {
@@ -712,7 +712,7 @@ impl Explorer {
         }
     }
 
-    /// 디스크의 변경을 반영한다. 검색 결과에서는 사라진 항목만 뺀다.
+    /// Picks up changes on disk. In search results, only removes items that are gone.
     fn sync(&mut self) {
         if self.editor.as_mut().is_some_and(|e| !e.refresh()) {
             self.editor = None;
@@ -798,7 +798,7 @@ impl Explorer {
             .collect()
     }
 
-    /// 화면에 보이는 선택 항목만 돌려준다. 필터에 가려진 파일이 함께 삭제되면 안 된다.
+    /// Returns only visible selected items. Files hidden by the filter must never be deleted along with them.
     fn selection(&self) -> Vec<PathBuf> {
         self.rows()
             .into_iter()
@@ -870,7 +870,7 @@ impl Explorer {
             }
             Act::LoadExtract => {
                 let paths = self.selection();
-                // 압축 파일이 아닌 것이 섞여 있으면 압축 풀기를 보여 주지 않는다.
+                // Hide extraction when the selection includes anything that is not an archive.
                 let all = !paths.is_empty() && paths.iter().all(|p| is_archive(p));
                 self.extract = all.then(|| Extract::start(ctx, self.hwnd, paths));
             }
@@ -882,7 +882,7 @@ impl Explorer {
             }
             Act::Go(dir) => self.go(dir),
             Act::Search => self.start_search(ctx, local_drives()),
-            // 검색 결과의 항목은 여러 폴더에 있어 붙여넣거나 만들 위치가 분명하지 않다.
+            // Search results span many folders, so there is no clear place to paste or create items.
             Act::Paste | Act::NewFolder if self.tab.search.is_some() => {}
             Act::Back => {
                 if self.tab.search.is_some() {
@@ -964,7 +964,7 @@ impl Explorer {
             match event {
                 egui::Event::Copy => acts.push(Act::Copy),
                 egui::Event::Cut => acts.push(Act::Cut),
-                // 다른 프로그램에서 그 뒤에 복사한 글자가 있으면 예전 파일 목록을 붙여넣지 않는다.
+                // Do not paste an old file list if another program has copied text since.
                 egui::Event::Paste(text)
                     if self.clip.as_ref().is_some_and(|c| clip_text(&c.0) == text) =>
                 {
@@ -973,7 +973,7 @@ impl Explorer {
                 egui::Event::Key {
                     key, physical_key, pressed: true, ..
                 } => match key {
-                    // Shift를 누르면 key가 숫자가 아니라 기호로 온다.
+                    // With Shift held, key is a symbol rather than a digit.
                     _ if modifiers.command
                         && modifiers.shift
                         && let Some(n) = [
@@ -1158,7 +1158,7 @@ impl Explorer {
         }
     }
 
-    /// 모든 보기의 항목이 똑같이 반응하게 한다. 이 항목을 골라야 하면 함께 누른 키를 돌려준다.
+    /// Makes items behave the same in every view. Returns the held modifiers if this item should be selected.
     fn item_input(
         &self,
         response: &egui::Response,
@@ -1207,7 +1207,7 @@ impl Explorer {
                     acts.push(act);
                 }
             }
-            // 늦게 나타나는 항목이 다른 항목을 밀어 잘못 누르지 않도록 맨 아래에 둔다.
+            // Kept at the bottom so that late items do not shift the others under the pointer.
             if let (true, Some(extract)) = (archive, &self.extract) {
                 ui.separator();
                 match &extract.items {
@@ -1230,18 +1230,18 @@ impl Explorer {
         rows.iter().position(|&i| self.tab.entries[i].path == *cursor)
     }
 
-    /// 자세히를 뺀 모든 보기.
+    /// Every view except details.
     fn grid(&mut self, ui: &mut egui::Ui, rows: &[usize], acts: &mut Vec<Act>, zones: &mut Zones) {
         let ctx = ui.ctx().clone();
         let (layout, image) = VIEWS[self.view];
-        let space = ui.available_size() - egui::Vec2::splat(16.0); // 스크롤 막대 자리
+        let space = ui.available_size() - egui::Vec2::splat(16.0); // room for the scroll bar
         let cell = match layout {
             Layout::Content => egui::vec2(space.x.max(200.0), 46.0),
             Layout::Tiles => egui::vec2(250.0, 60.0),
             Layout::Icons => egui::vec2(image.max(64.0) + 28.0, image + 32.0),
             _ => egui::vec2(240.0, 22.0),
         };
-        // 목록만 세로로 먼저 채운다. 한 줄에 들어가는 개수와 줄의 두께를 방향에 맞춰 잡는다.
+        // Only the list view fills columns first. Lay out items per line and line thickness along that direction.
         let down = layout == Layout::List;
         let (length, item, thick) =
             if down { (space.y, cell.y, cell.x) } else { (space.x, cell.x, cell.y) };
@@ -1295,7 +1295,7 @@ impl Explorer {
                 if let Some(texture) = thumbs.get(&key) {
                     let size = texture.resolution_vec2();
                     let limit = if size.max_elem() >= pixels as f32 { f32::INFINITY } else { 1.0 };
-                    // 작은 아이콘만 있는 파일은 흐려지지 않게 원래 크기로 둔다.
+                    // Files that only have a small icon keep its original size, to avoid blurring.
                     let size = size * (image / size.max_elem()).min(limit);
                     let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
                     let at = egui::Rect::from_center_size(center, size);
@@ -1348,7 +1348,7 @@ impl Explorer {
         if ui.rect_contains_pointer(ui.max_rect()) {
             self.zoom(&ui.ctx().clone());
         }
-        // 표보다 먼저 등록해야 행이 클릭을 먼저 받고, 빈 곳만 여기로 온다.
+        // Registered before the table so that rows get clicks first and only empty space reaches this.
         let background = ui.interact(ui.max_rect(), egui::Id::unique("bg"), egui::Sense::click());
         if background.clicked() {
             self.tab.selected.clear();
@@ -1381,7 +1381,7 @@ impl Explorer {
             .auto_shrink(false)
             .sense(egui::Sense::click_and_drag())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            // 크기를 바꿀 수 있는 열은 편집 창이 열려도 줄지 않아 나머지 열을 밀어낸다.
+            // Resizable columns do not shrink when the editor opens and would push the others out of view.
             .column(Column::remainder().at_least(120.0).clip(true).resizable(false))
             .column(Column::initial(130.0).clip(true))
             .column(Column::initial(kind_width).clip(true))
@@ -1476,7 +1476,7 @@ impl Explorer {
             if let Some(editor) = &mut self.editor
                 && let Ok(rest) = editor.path.strip_prefix(&path)
             {
-                // 편집 중인 파일이나 그 파일이 든 폴더의 이름이 바뀌었다.
+                // The file being edited, or a folder containing it, was renamed.
                 let new = path.with_file_name(&name);
                 editor.path = if rest.as_os_str().is_empty() { new } else { new.join(rest) };
             }
@@ -1502,7 +1502,7 @@ impl Explorer {
         self.editor.as_ref().is_some_and(Editor::dirty)
     }
 
-    /// 하나만 선택한 파일을 편집 창에 연다.
+    /// Opens the only selected file in the editor.
     fn update_editor(&mut self, ctx: &egui::Context) {
         let target = match self.selection().as_slice() {
             [one] => self.tab.entries.iter().find(|e| e.path == *one && !e.is_dir).map(|e| e.path.clone()),
@@ -1510,7 +1510,7 @@ impl Explorer {
         };
         let now = ctx.input(|i| i.time);
         if target != self.target {
-            // 창이 바로 생기면 더블클릭의 두 번째 클릭이 파일이 아니라 새 창에 떨어진다.
+            // If the pane opened at once, the second click of a double-click would land on it instead of the file.
             self.open_at = Some(if self.editor.is_some() { now } else { now + 0.35 });
             self.target = target;
         }
@@ -1525,7 +1525,7 @@ impl Explorer {
             return;
         }
         self.open_at = None;
-        // 고른 파일이 없어도 저장하지 않은 내용은 남겨 둔다.
+        // Keep unsaved changes even when nothing is selected.
         if !same && !self.unsaved() {
             self.editor = self.target.clone().and_then(Editor::open);
         }
@@ -1614,7 +1614,7 @@ impl Explorer {
 }
 
 impl eframe::App for Explorer {
-    // 창 크기·위치·최대화만 저장하고, 스크롤 위치 같은 화면 상태는 저장하지 않는다.
+    // Save only window size, position and maximized state, not UI state such as scroll positions.
     fn persist_egui_memory(&self) -> bool {
         false
     }
@@ -1676,7 +1676,7 @@ impl eframe::App for Explorer {
         self.keyboard(&ctx, &rows, &mut acts);
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui, &mut acts, &mut zones));
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui, &mut acts));
-        // 도구 모음에서 필터나 폴더가 바뀌었을 수 있으므로 다시 계산한다.
+        // The toolbar may have changed the filter or folder, so compute the rows again.
         let rows = self.rows();
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1725,16 +1725,16 @@ impl eframe::App for Explorer {
                 None => {}
             }
         }
-        // 저장하면 목록을 다시 읽으므로 줄을 다시 계산한다.
+        // Saving reloads the listing, so compute the rows again.
         let rows = self.rows();
         egui::CentralPanel::default().show(ui, |ui| self.table(ui, &rows, &mut acts, &mut zones));
         {
-            // 답을 기다리는 창이 떠 있으면 파일을 받지 않는다.
+            // Do not accept files while a dialog is waiting for an answer.
             let ready = self.renaming.is_none() && self.leaving.is_none() && !self.conflict;
             let scale = ctx.pixels_per_point();
             let mut drops = self.drops.lock().unwrap();
             drops.zones = zones.into_iter().filter(|_| ready).map(|(r, p)| (r * scale, p)).collect();
-            // 검색 결과에는 놓을 폴더가 정해져 있지 않다.
+            // Search results have no single folder to drop into.
             drops.current = (ready && self.tab.search.is_none()).then(|| self.tab.dir.clone());
         }
         self.rename_dialog(&ctx);
@@ -1816,7 +1816,7 @@ mod tests {
         fs::create_dir(&dst).unwrap();
         shell_op(0, FO_COPY, &[src.clone()], Some(&dst), 0).unwrap();
         assert!(src.exists() && dst.join("원본 1.txt").exists());
-        // 같은 폴더에 복사하면 원본을 두고 사본이 생긴다.
+        // Copying into the same folder keeps the original and creates a duplicate.
         shell_op(0, FO_COPY, &[src.clone()], Some(&dir), FOF_RENAMEONCOLLISION as u32).unwrap();
         assert_eq!(list_dir(&dir, false).unwrap().len(), 3);
         fs::remove_file(dst.join("원본 1.txt")).unwrap();
@@ -1878,7 +1878,7 @@ mod tests {
         assert_eq!(select(&mut app, Some("b.txt")), b);
         assert_eq!(select(&mut app, None), None);
 
-        // 고친 뒤에는 선택을 풀어도 남고, 다른 파일을 고르면 먼저 묻는다.
+        // After an edit the file stays open when deselected, and selecting another file asks first.
         select(&mut app, Some("a.rs"));
         app.editor.as_mut().unwrap().text = "new\n".into();
         assert_eq!(select(&mut app, None), a);
@@ -1892,7 +1892,7 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("a.rs")).unwrap(), "new\n");
         assert_eq!(select(&mut app, Some("b.txt")), b);
 
-        // 저장하는 사이 파일이 바뀌었으면 덮어쓰지 않고 내용을 그대로 둔다.
+        // If the file changed while saving, do not overwrite it and keep the edited text.
         app.editor.as_mut().unwrap().text = "mine".into();
         fs::write(dir.join("b.txt"), "other").unwrap();
         app.leave(&ctx, Leave::Quit, Answer::Save);
@@ -1924,7 +1924,7 @@ mod tests {
             });
             texts.collect::<Vec<_>>()
         };
-        // 대화 상자는 맨 위에 그려지므로 같은 글자가 여럿이면 마지막 것을 누른다.
+        // Dialogs are drawn on top, so click the last of several identical labels.
         let mut click = |app: &mut Explorer, label: &str| {
             for _ in 0..8 {
                 frame(app, Modifiers::NONE, vec![]);
@@ -1944,7 +1944,7 @@ mod tests {
         let read = || fs::read_to_string(&file).unwrap();
         click(&mut app, "b.txt");
         let texts = click(&mut app, "a.txt");
-        // 편집 창이 열려도 마지막 열까지 보인다. 마지막 a.txt는 편집 창의 제목이다.
+        // The last column stays visible with the editor open. The last a.txt is the editor's title.
         let x = |label: &str| texts.iter().rfind(|t| t.0 == label).expect(label).1.x;
         assert!(x("크기") < x("a.txt"), "{} {}", x("크기"), x("a.txt"));
         click(&mut app, "start");
@@ -1960,7 +1960,7 @@ mod tests {
         send(&mut app, Modifiers::NONE, key(Key::End, Modifiers::NONE));
         send(&mut app, Modifiers::NONE, egui::Event::Text("가".into()));
         assert_eq!(app.editor.as_ref().unwrap().text, "start가");
-        // 편집 중의 Delete 키가 파일을 지우면 안 된다.
+        // The Delete key must not delete the file while editing.
         send(&mut app, Modifiers::NONE, key(Key::Delete, Modifiers::NONE));
         assert!(app.running == 0 && file.exists());
         assert_eq!(read(), "start");
@@ -2036,7 +2036,7 @@ mod tests {
         frame(&mut app, vec![]);
         wheel(&mut app, -1.0, Modifiers::NONE);
         assert_eq!(app.view, DETAILS);
-        // 보던 곳이 보기를 바꿔도 화면에 남는다.
+        // The same place stays on screen when the view changes.
         app.scroll_top = Some(40);
         for _ in 0..30 {
             frame(&mut app, vec![]);
@@ -2067,7 +2067,7 @@ mod tests {
         assert_eq!(press(&mut app, Key::ArrowDown), columns + 1);
         assert_eq!(press(&mut app, Key::ArrowUp), 1);
         assert_eq!(press(&mut app, Key::ArrowUp), 1);
-        app.set_view(3); // 목록은 아래로 먼저 채운다.
+        app.set_view(3); // The list view fills downwards first.
         frame(&mut app, vec![]);
         assert_eq!(press(&mut app, Key::ArrowDown), 2);
         assert_eq!(press(&mut app, Key::ArrowRight), 2 + app.step.1);
@@ -2077,12 +2077,12 @@ mod tests {
         let key = (first.path.clone(), first.modified, 96);
         let start = Instant::now();
         while app.thumbs.as_ref().unwrap().get(&key).is_none() {
-            assert!(start.elapsed() < Duration::from_secs(20), "썸네일이 나오지 않음");
+            assert!(start.elapsed() < Duration::from_secs(20), "thumbnail never appeared");
             std::thread::sleep(Duration::from_millis(20));
             frame(&mut app, vec![]);
         }
 
-        // 놓을 곳이 등록되고, 놓은 파일은 그 폴더로 간다.
+        // Drop targets are registered, and dropped files go to that folder.
         assert!(app.drops.lock().unwrap().zones.iter().any(|z| z.1 == dir.join("0")));
         let drop = shell::Dropped { paths: vec![dir.join("01.png")], to: dir.join("0"), moving: true };
         app.drops.lock().unwrap().dropped.push(drop);
@@ -2127,7 +2127,7 @@ mod tests {
         assert_eq!(denied, 0);
         assert_eq!(find_all(vec![dir.clone()], "없는 이름").0.len(), 0);
 
-        // 앱을 통한 검색: 결과 표시, 삭제된 항목 제거, 뒤로 가면 원래 폴더.
+        // Search through the app: shows results, removes deleted items, and Back returns to the folder.
         let ctx = egui::Context::default();
         let mut app = Explorer::new();
         app.go(dir.clone());
@@ -2149,7 +2149,7 @@ mod tests {
 
     /// cargo test --release --bin explorer -- --ignored --nocapture
     #[test]
-    #[ignore = "PC 전체를 읽는 속도 측정"]
+    #[ignore = "benchmark that reads the whole PC"]
     fn bench_search() {
         let query = std::env::var("QUERY").unwrap_or("notepad.exe".into());
         for _ in 0..3 {
@@ -2184,7 +2184,7 @@ mod tests {
             };
             let mut host = eframe::Frame::_new_kittest();
             let out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut host));
-            // 화면에 그려진 글자와 위치
+            // Text drawn on screen, with positions
             let mut texts = Vec::new();
             for shape in out.shapes {
                 if let egui::Shape::Text(t) = shape.shape {
@@ -2224,7 +2224,7 @@ mod tests {
         assert_eq!(names(&app), ["c.txt"]);
         click(&mut app, "a.txt", Secondary, Modifiers::NONE, 1);
         assert_eq!(names(&app), ["a.txt"]);
-        click(&mut app, "sub", Primary, Modifiers::NONE, 1); // 메뉴 닫기
+        click(&mut app, "sub", Primary, Modifiers::NONE, 1); // close the menu
         click(&mut app, "sub", Primary, Modifiers::NONE, 2);
         assert_eq!(app.tab.dir, dir.join("sub"));
 

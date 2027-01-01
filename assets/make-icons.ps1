@@ -1,4 +1,4 @@
-﻿# 아이콘을 그려 .png(창), .res(exe에 넣는 리소스)를 만든다. 그림을 바꿨을 때만 실행한다.
+﻿# Draws the icon and writes .png (window) and .res (resource linked into the exe). Run only after changing the drawing.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $sizes = 16, 20, 24, 32, 40, 48, 64, 256
@@ -22,14 +22,14 @@ function Add-Fill($g, $path, $top, $bottom) {
     $g.FillPath((New-Object Drawing.Drawing2D.LinearGradientBrush $b, (New-Color $top), (New-Color $bottom), 90), $path)
 }
 
-# 좌표는 모두 100x100 기준
+# All coordinates are on a 100x100 canvas
 $draw = @{
     explorer = {
         param($g)
-        Add-Fill $g (New-Rounded 5 14 44 40 6) '#F0A31C' '#D98A0B'   # 탭
-        Add-Fill $g (New-Rounded 5 23 90 60 6) '#F0A31C' '#D98A0B'   # 뒤판
-        Add-Fill $g (New-Rounded 5 33 90 54 6) '#FFE391' '#FFC42E'   # 앞판
-        Add-Fill $g (New-Rounded 24 66 52 21 6) '#2FA4F0' '#0B6CC4'  # 파란 받침
+        Add-Fill $g (New-Rounded 5 14 44 40 6) '#F0A31C' '#D98A0B'   # tab
+        Add-Fill $g (New-Rounded 5 23 90 60 6) '#F0A31C' '#D98A0B'   # back
+        Add-Fill $g (New-Rounded 5 33 90 54 6) '#FFE391' '#FFC42E'   # front
+        Add-Fill $g (New-Rounded 24 66 52 21 6) '#2FA4F0' '#0B6CC4'  # blue base
         Add-Fill $g (New-Rounded 36 75 28 12.5 4) '#FFD765' '#FFC42E'
     }
 }
@@ -49,13 +49,13 @@ foreach ($name in $draw.Keys) {
         , $stream.ToArray()
     }
     [IO.File]::WriteAllBytes("$PSScriptRoot\$name.png", $images[-1])
-    # ICO: 머리말 6바이트, 크기마다 목록 16바이트, 그 뒤에 PNG들
+    # ICO: 6-byte header, 16-byte directory entry per size, then the PNGs
     $ico = "$env:TEMP\$name.ico"
     $w = New-Object IO.BinaryWriter ([IO.File]::Create($ico))
     foreach ($v in 0, 1, $sizes.Count) { $w.Write([uint16]$v) }
     $offset = 6 + 16 * $sizes.Count
     for ($i = 0; $i -lt $sizes.Count; $i++) {
-        $side = [byte]($sizes[$i] % 256)   # 256은 0으로 적는다
+        $side = [byte]($sizes[$i] % 256)   # 256 is stored as 0
         $w.Write($side); $w.Write($side); $w.Write([uint16]0)
         $w.Write([uint16]1); $w.Write([uint16]32)
         $w.Write([uint32]$images[$i].Length); $w.Write([uint32]$offset)
@@ -65,7 +65,7 @@ foreach ($name in $draw.Keys) {
     $w.Close()
     "1 ICON `"$($ico.Replace('\', '\\'))`"" | Set-Content "$env:TEMP\$name.rc" -Encoding Default
     & $rc.FullName /nologo /fo "$PSScriptRoot\$name.res" "$env:TEMP\$name.rc"
-    if ($LASTEXITCODE) { throw "rc.exe 실패: $name" }
+    if ($LASTEXITCODE) { throw "rc.exe failed: $name" }
     Remove-Item $ico, "$env:TEMP\$name.rc"
 }
 Get-ChildItem $PSScriptRoot | % { "$($_.Name) $($_.Length)" }

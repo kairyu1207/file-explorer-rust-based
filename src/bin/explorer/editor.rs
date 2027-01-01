@@ -1,4 +1,4 @@
-//! 선택한 텍스트 파일을 보고 고치는 오른쪽 창.
+//! Right-hand pane for viewing and editing the selected text file.
 
 use eframe::egui::{self, Color32, text::LayoutJob};
 use egui_extras::syntax_highlighting::{CodeTheme, TokenType, highlight};
@@ -7,9 +7,9 @@ use windows_sys::Win32::Globalization::{
     MB_ERR_INVALID_CHARS, MultiByteToWideChar, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte,
 };
 
-// shortcut: 파일을 UI 스레드에서 통째로 읽고 그린다. 더 큰 파일이 필요하면 보이는 부분만 그리게 바꿀 것.
+// shortcut: reads and lays out the whole file on the UI thread. For larger files, draw only the visible part.
 const MAX_SIZE: u64 = 1 << 20;
-/// 클라우드에만 있어서 읽으면 내려받기가 시작되는 파일 (OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS).
+/// Cloud-only files that would start downloading when read (OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS).
 const NOT_LOCAL: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
 const CP949: u32 = 949;
 
@@ -19,11 +19,11 @@ enum Encoding {
     Utf8Bom,
     Utf16Le,
     Utf16Be,
-    /// 예전 한글 윈도우 프로그램이 쓰는 인코딩.
+    /// Encoding used by older Korean Windows programs.
     Cp949,
 }
 
-/// 텍스트가 아니면 None.
+/// None if this is not text.
 fn decode(bytes: &[u8]) -> Option<(String, Encoding)> {
     let utf16 = |body: &[u8], unit: fn([u8; 2]) -> u16| {
         let (pairs, rest) = body.as_chunks::<2>();
@@ -57,13 +57,13 @@ fn encode(text: &str, encoding: Encoding) -> Result<Vec<u8>, String> {
 fn from_cp949(bytes: &[u8]) -> Option<String> {
     let len = bytes.len() as i32;
     let call = |out: *mut u16, size| {
-        // SAFETY: 입력 길이를 함께 넘기고, out은 null이거나 size만큼 쓸 수 있다.
+        // SAFETY: the input length is passed along, and out is null or writable for size units.
         unsafe { MultiByteToWideChar(CP949, MB_ERR_INVALID_CHARS, bytes.as_ptr(), len, out, size) }
     };
     let mut wide = vec![0; call(null_mut(), 0) as usize];
     call(wide.as_mut_ptr(), wide.len() as i32);
     let text = String::from_utf16(&wide).ok()?;
-    // 되돌렸을 때 같아야 저장해도 고치지 않은 부분이 그대로 남는다.
+    // Must round-trip, so that saving leaves the unedited parts unchanged.
     (to_cp949(&text)? == bytes).then_some(text)
 }
 
@@ -74,7 +74,7 @@ fn to_cp949(text: &str) -> Option<Vec<u8>> {
     }
     let mut lost = 0;
     let mut call = |out: *mut u8, size| {
-        // SAFETY: 입력 길이를 함께 넘기고, out은 null이거나 size만큼 쓸 수 있다.
+        // SAFETY: the input length is passed along, and out is null or writable for size bytes.
         unsafe {
             WideCharToMultiByte(CP949, WC_NO_BEST_FIT_CHARS, wide.as_ptr(), wide.len() as i32, out, size, null(), &mut lost)
         }
@@ -112,14 +112,14 @@ fn theme(style: &egui::Style) -> CodeTheme {
 
 pub struct Editor {
     pub path: PathBuf,
-    /// 줄바꿈은 항상 \n이고, 저장할 때 원래 방식으로 되돌린다.
+    /// Line breaks are always \n here and are restored to the original style on save.
     pub text: String,
     saved: String,
-    /// 마지막으로 읽거나 쓴 파일 내용. 그 사이 다른 프로그램이 바꿨는지 비교한다.
+    /// File contents as last read or written, to detect changes made by other programs.
     disk: Vec<u8>,
     encoding: Encoding,
     crlf: bool,
-    /// 아직 그린 적이 없으면 true. 이전 파일의 커서, 실행 취소 기록, 스크롤을 지운다.
+    /// True until first drawn. Clears the previous file's cursor, undo history and scroll position.
     fresh: bool,
 }
 
@@ -130,7 +130,7 @@ pub enum Click {
 }
 
 impl Editor {
-    /// 텍스트가 아니거나, 너무 크거나, 읽을 수 없으면 None.
+    /// None if the file is not text, too large or unreadable.
     pub fn open(path: PathBuf) -> Option<Self> {
         let meta = fs::metadata(&path).ok()?;
         if !meta.is_file() || meta.len() > MAX_SIZE || meta.file_attributes() & NOT_LOCAL != 0 {
@@ -139,7 +139,7 @@ impl Editor {
         let disk = fs::read(&path).ok()?;
         let (raw, encoding) = decode(&disk)?;
         let text = raw.replace("\r\n", "\n");
-        // 섞여 있으면 많은 쪽으로 통일한다. 줄바꿈이 없으면 윈도우 방식을 쓴다.
+        // Mixed line breaks are unified to the more common style. Files without any use the Windows style.
         let crlf = (raw.len() - text.len()) * 2 >= text.matches('\n').count();
         Some(Self { path, saved: text.clone(), text, disk, encoding, crlf, fresh: true })
     }
@@ -148,7 +148,7 @@ impl Editor {
         self.text != self.saved
     }
 
-    /// 고치지 않은 파일이 디스크에서 바뀌었으면 새 내용을 보여 준다. 더는 열 수 없으면 false.
+    /// Shows new contents when an unedited file changed on disk. False if it can no longer be opened.
     pub fn refresh(&mut self) -> bool {
         if self.dirty() {
             return true;
@@ -160,7 +160,7 @@ impl Editor {
         true
     }
 
-    /// 다른 프로그램이 그 사이 파일을 바꿨으면 쓰지 않고 Ok(false)를 돌려준다.
+    /// Returns Ok(false) without writing if another program changed the file in the meantime.
     pub fn save(&mut self, overwrite: bool) -> Result<bool, String> {
         let mut text = self.text.replace("\r\n", "\n");
         if self.crlf {
@@ -170,7 +170,7 @@ impl Editor {
         if !overwrite && fs::read(&self.path).ok().as_ref() != Some(&self.disk) {
             return Ok(false);
         }
-        // fs::write는 먼저 파일을 비우고, 숨김 파일에는 쓰지 못한다.
+        // fs::write truncates the file first, and cannot write to hidden files.
         let write = || {
             let mut file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(&self.path)?;
             file.write_all(&bytes)?;
@@ -228,7 +228,7 @@ impl Editor {
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
             let mut job: LayoutJob =
                 highlight(ui.ctx(), ui.style(), &theme, text.as_str(), language(&extension));
-            // 모르는 언어는 전체가 한 덩어리의 회색 글자로 온다.
+            // Unknown languages come back as a single gray section.
             if let [all] = job.sections.as_mut_slice() {
                 all.format.color = Color32::WHITE;
             }
@@ -248,7 +248,7 @@ impl Editor {
                 .min_size(ui.available_size())
                 .layouter(&mut layouter)
                 .show(ui);
-            // 줄 번호는 가로로 스크롤해도 왼쪽에 남는다.
+            // Line numbers stay on the left while scrolling horizontally.
             let clip = ui.clip_rect();
             let area = egui::Rect::from_min_max(clip.min, egui::pos2(clip.left() + gutter, clip.bottom()));
             ui.painter().rect_filled(area, 0.0, ui.visuals().panel_fill);
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn save_keeps_encoding_and_line_endings() {
         let path = std::env::temp_dir().join(format!("rust-editor-{}.txt", std::process::id()));
-        let cp949 = b"\xB0\xA1\r\n\xB3\xAA\r\n"; // 가, 나
+        let cp949 = b"\xB0\xA1\r\n\xB3\xAA\r\n"; // two Korean letters
         let utf16: Vec<u8> = "\u{FEFF}가\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
         let utf16be: Vec<u8> = "\u{FEFF}가\n".encode_utf16().flat_map(u16::to_be_bytes).collect();
         for (bytes, encoding, crlf) in [
@@ -292,7 +292,7 @@ mod tests {
             assert_eq!(editor.save(false), Ok(true));
             assert_eq!(fs::read(&path).unwrap(), bytes, "{encoding:?}");
         }
-        // 짧아진 내용도 끝까지 맞아야 하고, 저장할 수 없는 글자가 있으면 파일을 건드리지 않는다.
+        // Shortened contents must match to the end, and unsupported characters must leave the file untouched.
         fs::write(&path, cp949).unwrap();
         let mut editor = Editor::open(path.clone()).unwrap();
         editor.text = "나".into();
