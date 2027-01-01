@@ -439,7 +439,7 @@ impl Explorer {
         let places: Vec<_> = [
             ("🏠 홈", FOLDERID_Profile),
             ("🖥 바탕 화면", FOLDERID_Desktop),
-            ("⬇ 다운로드", FOLDERID_Downloads),
+            ("📥 다운로드", FOLDERID_Downloads),
             ("📄 문서", FOLDERID_Documents),
             ("🖼 사진", FOLDERID_Pictures),
             ("🎵 음악", FOLDERID_Music),
@@ -797,9 +797,9 @@ impl Explorer {
                 }
             };
             let searching = self.search.is_some();
-            button(self.pos > 0 || searching, "⬅", "뒤로 (Alt+←)", Act::Back);
-            button(self.pos + 1 < self.history.len(), "➡", "앞으로 (Alt+→)", Act::Forward);
-            button(self.dir.parent().is_some(), "⬆", "위로 (Alt+↑)", Act::Up);
+            button(self.pos > 0 || searching, "←", "뒤로 (Alt+←)", Act::Back);
+            button(self.pos + 1 < self.history.len(), "→", "앞으로 (Alt+→)", Act::Forward);
+            button(self.dir.parent().is_some(), "↑", "위로 (Alt+↑)", Act::Up);
             button(true, "⟲", "새로 고침 (F5)", Act::Refresh);
             let width = (ui.available_width() - 310.0).max(100.0);
             let address = ui.add(egui::TextEdit::singleline(&mut self.address).desired_width(width));
@@ -894,7 +894,8 @@ impl Explorer {
             .auto_shrink(false)
             .sense(egui::Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::remainder().at_least(160.0).clip(true))
+            // 크기를 바꿀 수 있는 열은 편집 창이 열려도 줄지 않아 나머지 열을 밀어낸다.
+            .column(Column::remainder().at_least(120.0).clip(true).resizable(false))
             .column(Column::initial(130.0).clip(true))
             .column(Column::initial(kind_width).clip(true))
             .column(Column::initial(90.0).clip(true));
@@ -1215,7 +1216,7 @@ impl eframe::App for Explorer {
         if let Some(editor) = &mut self.editor {
             let width = ui.available_width();
             let click = egui::Panel::right("editor")
-                .default_size(width * 0.45)
+                .default_size(width * 0.4)
                 .size_range(200.0..=(width - 250.0).max(200.0))
                 .show(ui, |ui| editor.ui(ui))
                 .inner;
@@ -1411,9 +1412,14 @@ mod tests {
             for _ in 0..8 {
                 frame(app, Modifiers::NONE, vec![]);
             }
+            frame(app, Modifiers::NONE, vec![])
         };
         let read = || fs::read_to_string(&file).unwrap();
-        click(&mut app, "a.txt");
+        click(&mut app, "b.txt");
+        let texts = click(&mut app, "a.txt");
+        // 편집 창이 열려도 마지막 열까지 보인다. 마지막 a.txt는 편집 창의 제목이다.
+        let x = |label: &str| texts.iter().rfind(|t| t.0 == label).expect(label).1.x;
+        assert!(x("크기") < x("a.txt"), "{} {}", x("크기"), x("a.txt"));
         click(&mut app, "start");
         let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
         let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
