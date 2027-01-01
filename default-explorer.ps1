@@ -30,7 +30,9 @@ if ($Undo) {
     if ($key -and $key.GetValue('') -eq "`"$exe`"") { $classes.DeleteSubKeyTree($winE) }
 }
 else {
-    $source = "$PSScriptRoot\dist\파일 탐색기.exe"
+    # 배포판에서는 스크립트 옆에, 소스 폴더에서는 dist에 있다.
+    $source = "$PSScriptRoot\파일 탐색기.exe"
+    if (-not (Test-Path -LiteralPath $source)) { $source = "$PSScriptRoot\dist\파일 탐색기.exe" }
     if (-not (Test-Path -LiteralPath $source)) { throw "없는 파일: $source" }
     $key = $classes.OpenSubKey("$winE\shell\opennewwindow\command")
     if ($key -and $key.GetValue('') -ne "`"$exe`"") { throw 'Win+E가 이미 다른 프로그램에 연결되어 있어 멈췄습니다.' }
