@@ -86,6 +86,10 @@ const TEXTS: &[[&str; 5]] = &[
     ["Details", "자세히", "詳細", "详细信息", "Detalles"],
     ["Tiles", "타일", "並べて表示", "平铺", "Mosaicos"],
     ["Content", "내용", "コンテンツ", "内容", "Contenido"],
+    // Updates
+    ["Check for updates daily", "매일 업데이트 확인", "毎日更新を確認", "每天检查更新", "Buscar actualizaciones cada día"],
+    ["New version {}", "새 버전 {}", "新しいバージョン {}", "新版本 {}", "Nueva versión {}"],
+    ["Open the download page", "다운로드 페이지 열기", "ダウンロード ページを開く", "打开下载页面", "Abrir la página de descarga"],
     // Listing
     ["Name", "이름", "名前", "名称", "Nombre"],
     ["Date modified", "수정한 날짜", "更新日時", "修改日期", "Modificado"],

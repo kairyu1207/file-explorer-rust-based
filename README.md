@@ -23,6 +23,12 @@ Tested only on Windows 11.
 - **Drag and drop**: move or copy files to other programs, folders and tabs
 - **Archive extraction**: shows the extraction menu of your installed archive program, such as Bandizip or 7-Zip, when you right-click an archive
 
+## Updates
+
+Once a day, when it starts, the app asks GitHub for the latest release number and shows a button in the toolbar if there is a newer version. The button opens the download page; nothing is downloaded or installed automatically. GitHub sees the request like any visit to its website, including your IP address, and the app sends nothing about you or your files. It never connects on the very first start, and you can turn this off under **View → Check for updates daily**.
+
+To update, replace the old files with the new ones. If this is your default explorer, also run `set-default.cmd` again.
+
 ## Use it as the default explorer
 
 Run `set-default.cmd` to open folders, drives and `Win+E` with this explorer. It copies the exe to `%LOCALAPPDATA%\Programs\rust-explorer`, affects only the current user and needs no administrator rights. Run `undo-default.cmd` to go back.

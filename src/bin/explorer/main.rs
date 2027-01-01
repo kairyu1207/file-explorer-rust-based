@@ -3,6 +3,7 @@
 mod editor;
 mod lang;
 mod shell;
+mod update;
 
 use editor::{Click, Editor};
 use shell::{DropState, Extract, Thumbs, is_archive};
@@ -10,6 +11,7 @@ use eframe::egui::{self, Key, Modifiers};
 use egui_extras::{Column, TableBuilder};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use lang::{LANGUAGES, t, tf};
+use update::Update;
 use rust_desktop_tools::{human_size, setup, sort_header, wide, window};
 use std::{
     collections::HashSet,
@@ -93,7 +95,7 @@ fn local_time(filetime: u64) -> String {
 }
 
 fn open_file(path: &Path) -> Result<(), String> {
-    let (file, dir) = (wide(path), path.parent().map(wide));
+    let (file, dir) = (wide(path), path.parent().filter(|p| p.is_dir()).map(wide));
     // SAFETY: every string is NUL-terminated and outlives the call.
     let code = unsafe {
         ShellExecuteW(
@@ -533,6 +535,7 @@ struct Explorer {
     leaving: Option<Leave>,
     /// Asking for the interface language, on the first start.
     choosing: bool,
+    update: Update,
     /// Another program changed the file that is being saved.
     conflict: bool,
     places: Vec<(&'static str, PathBuf)>,
@@ -604,6 +607,7 @@ impl Explorer {
             open_at: None,
             leaving: None,
             choosing: false,
+            update: Update::load(None),
             conflict: false,
             places,
             show_hidden: false,
@@ -1153,11 +1157,21 @@ impl Explorer {
                         self.set_view(view);
                     }
                 }
+                ui.separator();
+                if ui.checkbox(&mut self.update.enabled, t("Check for updates daily")).changed() {
+                    self.update.start(ui.ctx());
+                }
             })
             .response
             .on_hover_text(t("You can also use Ctrl+wheel over the list"));
             // Not translated, so that it can be found in a language the user cannot read.
             ui.menu_button("Language", |ui| self.language_buttons(ui));
+            if let Some(tag) = self.update.available() {
+                let button = egui::Button::new(tf("New version {}", &[&tag])).selected(true);
+                if ui.add(button).on_hover_text(t("Open the download page")).clicked() {
+                    self.status = open_file(Path::new(&update::page())).err().unwrap_or_default();
+                }
+            }
         });
         ui.add_space(4.0);
     }
@@ -1658,6 +1672,7 @@ impl eframe::App for Explorer {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("view", self.view.to_string());
+        self.update.save(storage);
         if !self.choosing {
             storage.set_string("language", LANGUAGES[lang::current()].0.into());
         }
@@ -1799,6 +1814,11 @@ fn main() -> eframe::Result {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Title(t("File Explorer").into()));
             let mut app = Explorer::new();
             app.choosing = saved.is_none();
+            app.update = Update::load(cc.storage);
+            // Not on the very first start, so that checking can be turned off before it ever connects.
+            if !app.choosing {
+                app.update.start(&cc.egui_ctx);
+            }
             let view = cc.storage.and_then(|s| s.get_string("view")?.parse().ok());
             app.view = view.filter(|v| *v < VIEWS.len()).unwrap_or(DETAILS);
             if let Ok(RawWindowHandle::Win32(handle)) = cc.window_handle().map(|h| h.as_raw()) {
