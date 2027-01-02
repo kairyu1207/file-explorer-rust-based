@@ -1,4 +1,5 @@
-﻿# Builds the release zip in dist.
+# Builds the installer and its SHA-256 in dist. Upload both to the release: the update button downloads them.
+# Needs Inno Setup 6: winget install JRSoftware.InnoSetup
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $cargo = "$env:USERPROFILE\.cargo\bin\cargo.exe"
@@ -18,12 +19,6 @@ $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes("$
 if ($text -match 'VCRUNTIME140' -or $text.Contains($env:USERPROFILE)) { throw 'The exe still contains a runtime dependency or local paths.' }
 
 $meta = & $cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
-$stage = "$PSScriptRoot\target\dist\zip"
-if (Test-Path $stage) { Remove-Item -Recurse $stage }
-New-Item -ItemType Directory $stage | Out-Null
-Copy-Item $exe "$stage\rust-explorer.exe"
-Copy-Item LICENSE, default-explorer.ps1, set-default.cmd, undo-default.cmd, uninstall.cmd $stage
-
 # The library licenses require their notices to ship with the exe.
 $notices = foreach ($package in $meta.packages | Where-Object source | Sort-Object name) {
     $files = Get-ChildItem (Split-Path $package.manifest_path) -Recurse -File |
@@ -31,11 +26,16 @@ $notices = foreach ($package in $meta.packages | Where-Object source | Sort-Obje
     "==== $($package.name) $($package.version) ($($package.license)) $($package.repository)"
     foreach ($file in $files) { [IO.File]::ReadAllText($file.FullName) }
 }
-[IO.File]::WriteAllLines("$stage\THIRD-PARTY-LICENSES.txt", [string[]]$notices)
+[IO.File]::WriteAllLines("$PSScriptRoot\target\dist\THIRD-PARTY-LICENSES.txt", [string[]]$notices)
 
 $version = ($meta.packages | Where-Object name -EQ 'rust-desktop-tools').version
-$zip = "$PSScriptRoot\dist\rust-file-explorer-v$version-x64.zip"
-if (Test-Path $zip) { Remove-Item $zip }
-Compress-Archive "$stage\*" $zip
-Get-Item $zip | ForEach-Object { "$($_.FullName) $($_.Length)" }
-(Get-FileHash $zip).Hash
+$iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) { throw 'Inno Setup 6 is not installed.' }
+& $iscc /Qp "/DVersion=$version" installer\setup.iss
+if ($LASTEXITCODE) { throw 'Building the installer failed' }
+$setup = "$PSScriptRoot\dist\rust-explorer-setup.exe"
+$hash = (Get-FileHash $setup).Hash
+[IO.File]::WriteAllText("$setup.sha256", $hash)
+"$setup $((Get-Item $setup).Length)"
+$hash

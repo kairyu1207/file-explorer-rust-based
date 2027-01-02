@@ -90,6 +90,11 @@ const TEXTS: &[[&str; 5]] = &[
     ["Check for updates daily", "매일 업데이트 확인", "毎日更新を確認", "每天检查更新", "Buscar actualizaciones cada día"],
     ["New version {}", "새 버전 {}", "新しいバージョン {}", "新版本 {}", "Nueva versión {}"],
     ["Open the download page", "다운로드 페이지 열기", "ダウンロード ページを開く", "打开下载页面", "Abrir la página de descarga"],
+    ["Download, install and restart", "내려받아 설치하고 다시 시작", "ダウンロードしてインストールし、再起動", "下载、安装并重新启动", "Descargar, instalar y reiniciar"],
+    ["Updating…", "업데이트 중…", "更新中…", "正在更新…", "Actualizando…"],
+    ["Download failed", "내려받지 못했습니다", "ダウンロードに失敗しました", "下载失败", "Error de descarga"],
+    ["The downloaded file is damaged", "내려받은 파일이 손상되었습니다", "ダウンロードしたファイルが破損しています", "下载的文件已损坏", "El archivo descargado está dañado"],
+    ["Could not update: {}. Click the button again to open the download page.", "업데이트하지 못했습니다: {}. 버튼을 다시 누르면 다운로드 페이지가 열립니다.", "更新できませんでした: {}。もう一度ボタンを押すとダウンロード ページが開きます。", "无法更新：{}。再次点击按钮可打开下载页面。", "No se pudo actualizar: {}. Pulse de nuevo el botón para abrir la página de descarga."],
     // Listing
     ["Name", "이름", "名前", "名称", "Nombre"],
     ["Date modified", "수정한 날짜", "更新日時", "修改日期", "Modificado"],
@@ -147,7 +152,7 @@ const TEXTS: &[[&str; 5]] = &[
 
 #[test]
 fn every_text_is_translated_and_used() {
-    let sources = [include_str!("main.rs"), include_str!("editor.rs")];
+    let sources = [include_str!("main.rs"), include_str!("editor.rs"), include_str!("update.rs")];
     for (i, row) in TEXTS.iter().enumerate() {
         assert!(TEXTS[..i].iter().all(|r| r[0] != row[0]), "duplicate: {}", row[0]);
         for text in row {

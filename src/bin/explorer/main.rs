@@ -11,7 +11,7 @@ use eframe::egui::{self, Key, Modifiers};
 use egui_extras::{Column, TableBuilder};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use lang::{LANGUAGES, t, tf};
-use update::Update;
+use update::{RESTART, Step, TABS, Update};
 use rust_desktop_tools::{human_size, setup, sort_header, wide, window};
 use std::{
     collections::HashSet,
@@ -661,10 +661,16 @@ impl Explorer {
         .into_iter()
         .filter_map(|(label, id)| Some((label, known_folder(&id)?)))
         .collect();
-        let start = std::env::args_os()
-            .nth(1)
-            .and_then(|p| typed_path(Path::new(""), &p.to_string_lossy()).ok())
-            .filter(|p| p.is_dir())
+        // Windows passes one folder. An update passes every open tab, the visible one first.
+        let tabs = std::env::var_os(TABS).unwrap_or_default();
+        let mut dirs = std::env::args_os()
+            .skip(1)
+            .take(1)
+            .chain(std::env::split_paths(&tabs).map(PathBuf::into_os_string))
+            .filter_map(|p| typed_path(Path::new(""), &p.to_string_lossy()).ok())
+            .filter(|p| p.is_dir());
+        let start = dirs
+            .next()
             .or_else(|| places.first().map(|p| p.1.clone()))
             .unwrap_or_else(|| "C:\\".into());
         let (done_tx, done_rx) = mpsc::channel();
@@ -703,6 +709,10 @@ impl Explorer {
             done_rx,
         };
         app.load(start);
+        for dir in dirs {
+            app.new_tab(dir);
+        }
+        app.switch_tab(0);
         app
     }
 
@@ -1293,10 +1303,20 @@ impl Explorer {
             .on_hover_text(t("You can also use Ctrl+wheel over the list"));
             // Not translated, so that it can be found in a language the user cannot read.
             ui.menu_button("Language", |ui| self.language_buttons(ui));
-            if let Some(tag) = self.update.available() {
+            if matches!(self.update.step, Step::Loading(_) | Step::Restart(_)) {
+                ui.spinner();
+                ui.label(t("Updating…"));
+            } else if let Some(tag) = self.update.available() {
                 let button = egui::Button::new(tf("New version {}", &[&tag])).selected(true);
-                if ui.add(button).on_hover_text(t("Open the download page")).clicked() {
-                    self.status = open_file(Path::new(&update::page())).err().unwrap_or_default();
+                let failed = matches!(self.update.step, Step::Failed);
+                let tip = if failed { t("Open the download page") } else { t("Download, install and restart") };
+                if ui.add(button).on_hover_text(tip).clicked() {
+                    self.status.clear();
+                    match &self.update.step {
+                        Step::Failed => self.report(open_file(Path::new(&update::page()))),
+                        Step::Ready(setup) => self.update.step = Step::Restart(setup.clone()),
+                        _ => self.update.install(ui.ctx()),
+                    }
                 }
             }
         });
@@ -1774,6 +1794,8 @@ impl Explorer {
 
     fn leave(&mut self, ctx: &egui::Context, leave: Leave, answer: Answer) {
         self.leaving = None;
+        // Set again below if the window does close.
+        let restart = RESTART.lock().unwrap().take();
         let go = match answer {
             Answer::Save => self.save_editor(false),
             Answer::Discard => true,
@@ -1782,6 +1804,7 @@ impl Explorer {
         if go {
             self.editor = None;
             if leave == Leave::Quit {
+                *RESTART.lock().unwrap() = restart;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         } else if leave == Leave::Switch
@@ -1878,6 +1901,18 @@ impl eframe::App for Explorer {
             self.sync();
         }
         self.receive_results(&ctx);
+        if let Err(e) = self.update.finish() {
+            self.status = e;
+        }
+        // Closing would stop a copy or move halfway.
+        if let Step::Restart(setup) = &self.update.step
+            && self.running == 0
+        {
+            let dirs = [&self.tab].into_iter().chain(&self.others).map(|tab| tab.dir.clone());
+            *RESTART.lock().unwrap() = Some((setup.clone(), dirs.collect()));
+            self.update.step = Step::Ready(setup.clone());
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         if self.unsaved() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2008,20 +2043,28 @@ impl eframe::App for Explorer {
 }
 
 fn main() -> eframe::Result {
-    eframe::run_native(
+    let result = eframe::run_native(
         "rust-explorer",
         window("File Explorer", [1000.0, 640.0], include_bytes!("../../../assets/explorer.png")),
         Box::new(|cc| {
             setup(&cc.egui_ctx);
             let saved = cc.storage.and_then(|s| s.get_string("language"));
-            let saved = saved.and_then(|code| LANGUAGES.iter().position(|l| l.0 == code));
+            let first = saved.is_none();
+            // The installer leaves the language chosen there next to the exe.
+            let saved = saved.or_else(|| {
+                fs::read_to_string(std::env::current_exe().ok()?.with_file_name("language")).ok()
+            });
+            let saved = saved.and_then(|code| LANGUAGES.iter().position(|l| l.0 == code.trim()));
             lang::set(saved.unwrap_or_else(lang::system));
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Title(t("File Explorer").into()));
             let mut app = Explorer::new();
             app.choosing = saved.is_none();
             app.update = Update::load(cc.storage);
+            // SAFETY: nothing else has started a thread that reads the environment. Programs opened from here
+            // must not inherit the tabs.
+            unsafe { std::env::remove_var(TABS) };
             // Not on the very first start, so that checking can be turned off before it ever connects.
-            if !app.choosing {
+            if !first {
                 app.update.start(&cc.egui_ctx);
             }
             let view = cc.storage.and_then(|s| s.get_string("view")?.parse().ok());
@@ -2032,7 +2075,15 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(app))
         }),
-    )
+    );
+    // Only now are the settings saved for the new version to read.
+    if let Some((setup, dirs)) = RESTART.lock().unwrap().take() {
+        // Folder names may contain ";" but not quotes, so this cannot fail. Never empty: the installer checks it.
+        let tabs = std::env::join_paths(dirs).unwrap_or_default();
+        let lang = format!("/LANG={}", LANGUAGES[lang::current()].0);
+        _ = std::process::Command::new(setup).args(["/SILENT", &lang]).env(TABS, tabs).spawn();
+    }
+    result
 }
 
 #[cfg(test)]

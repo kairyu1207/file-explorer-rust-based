@@ -1,4 +1,4 @@
-﻿# Draws the icon and writes .png (window) and .res (resource linked into the exe). Run only after changing the drawing.
+﻿# Draws the icon and writes .png (window), .ico (installer) and .res (resource linked into the exe). Run only after changing the drawing.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $sizes = 16, 20, 24, 32, 40, 48, 64, 256
@@ -50,7 +50,7 @@ foreach ($name in $draw.Keys) {
     }
     [IO.File]::WriteAllBytes("$PSScriptRoot\$name.png", $images[-1])
     # ICO: 6-byte header, 16-byte directory entry per size, then the PNGs
-    $ico = "$env:TEMP\$name.ico"
+    $ico = "$PSScriptRoot\$name.ico"
     $w = New-Object IO.BinaryWriter ([IO.File]::Create($ico))
     foreach ($v in 0, 1, $sizes.Count) { $w.Write([uint16]$v) }
     $offset = 6 + 16 * $sizes.Count
@@ -66,6 +66,6 @@ foreach ($name in $draw.Keys) {
     "1 ICON `"$($ico.Replace('\', '\\'))`"" | Set-Content "$env:TEMP\$name.rc" -Encoding Default
     & $rc.FullName /nologo /fo "$PSScriptRoot\$name.res" "$env:TEMP\$name.rc"
     if ($LASTEXITCODE) { throw "rc.exe failed: $name" }
-    Remove-Item $ico, "$env:TEMP\$name.rc"
+    Remove-Item "$env:TEMP\$name.rc"
 }
 Get-ChildItem $PSScriptRoot | % { "$($_.Name) $($_.Length)" }
