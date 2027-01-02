@@ -103,6 +103,15 @@ const TEXTS: &[[&str; 5]] = &[
     ["Open in new tab", "새 탭에서 열기", "新しいタブで開く", "在新标签页中打开", "Abrir en una pestaña nueva"],
     ["Open file location", "파일 위치 열기", "ファイルの場所を開く", "打开文件所在的位置", "Abrir la ubicación del archivo"],
     ["Loading extraction menu…", "압축 풀기 메뉴 불러오는 중…", "展開メニューを読み込み中…", "正在加载解压菜单…", "Cargando el menú de extracción…"],
+    // Date groups
+    ["Today", "오늘", "今日", "今天", "Hoy"],
+    ["Yesterday", "어제", "昨日", "昨天", "Ayer"],
+    ["Earlier this week", "이번 주 초", "今週の初め", "本周早些时候", "A principios de esta semana"],
+    ["Last week", "지난주", "先週", "上周", "La semana pasada"],
+    ["Earlier this month", "이번 달 초", "今月の初め", "本月早些时候", "A principios de este mes"],
+    ["Last month", "지난달", "先月", "上月", "El mes pasado"],
+    ["Earlier this year", "올해 초", "今年の初め", "今年早些时候", "A principios de este año"],
+    ["A long time ago", "오래 전", "ずっと前", "很久以前", "Hace mucho tiempo"],
     // Status bar
     ["{} items", "{}개 항목", "{} 個の項目", "{} 个项目", "{} elementos"],
     ["{} selected ({})", "{}개 선택 ({})", "{} 個を選択 ({})", "已选择 {} 个 ({})", "{} seleccionados ({})"],

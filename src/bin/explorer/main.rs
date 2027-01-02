@@ -16,6 +16,7 @@ use rust_desktop_tools::{human_size, setup, sort_header, wide, window};
 use std::{
     collections::HashSet,
     fs, io,
+    ops::Range,
     os::windows::{
         ffi::OsStringExt,
         fs::MetadataExt,
@@ -26,16 +27,17 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use windows::Win32::Foundation::HWND;
 use windows_sys::{
     Win32::{
         Foundation::{ERROR_CANCELLED, FILETIME, SYSTEMTIME},
+        Globalization::{GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK, LOCALE_RETURN_NUMBER},
         Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, MoveFileW},
         System::{
             Com::CoTaskMemFree,
-            Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+            Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime},
         },
         UI::{
             Input::KeyboardAndMouse::GetActiveWindow,
@@ -74,7 +76,7 @@ fn drives() -> Vec<PathBuf> {
         .collect()
 }
 
-fn local_time(filetime: u64) -> String {
+fn to_local(filetime: u64) -> Option<SYSTEMTIME> {
     let ft = FILETIME {
         dwLowDateTime: filetime as u32,
         dwHighDateTime: (filetime >> 32) as u32,
@@ -85,13 +87,37 @@ fn local_time(filetime: u64) -> String {
         if FileTimeToSystemTime(&ft, &mut utc) == 0
             || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut t) == 0
         {
-            return String::new();
+            return None;
         }
-        format!(
-            "{}-{:02}-{:02} {:02}:{:02}",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute
-        )
+        Some(t)
     }
+}
+
+fn local_time(filetime: u64) -> String {
+    to_local(filetime).map_or(String::new(), |t| {
+        format!("{}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute)
+    })
+}
+
+/// The local date as (days since Monday 1601-01-01, months since year 0).
+fn local_date(filetime: u64) -> (i64, i32) {
+    let Some(t) = to_local(filetime) else { return (0, 0) };
+    let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: both pointers refer to local variables.
+    unsafe { SystemTimeToFileTime(&t, &mut ft) };
+    let ticks = (ft.dwHighDateTime as i64) << 32 | ft.dwLowDateTime as i64;
+    (ticks / 864_000_000_000, t.wYear as i32 * 12 + t.wMonth as i32 - 1)
+}
+
+/// The first day of the week in the Windows settings. 0 is Monday.
+fn first_weekday() -> i64 {
+    let mut day = 0u32;
+    // SAFETY: with LOCALE_RETURN_NUMBER the result is a u32, which is two UTF-16 units long.
+    unsafe {
+        let kind = LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER;
+        GetLocaleInfoEx(std::ptr::null(), kind, (&raw mut day).cast(), 2);
+    }
+    day as i64
 }
 
 fn open_file(path: &Path) -> Result<(), String> {
@@ -199,6 +225,42 @@ struct Entry {
     is_dir: bool,
     size: u64,
     modified: u64,
+    /// Index into DATE_GROUPS plus 1, or 0 in folders that are not grouped. Filled in while sorting.
+    group: usize,
+}
+
+/// Newest first, as in Windows Explorer.
+const DATE_GROUPS: [&str; 8] = [
+    "Today",
+    "Yesterday",
+    "Earlier this week",
+    "Last week",
+    "Earlier this month",
+    "Last month",
+    "Earlier this year",
+    "A long time ago",
+];
+
+/// Dates are those of local_date.
+fn date_group((day, month): (i64, i32), (today, this_month): (i64, i32), first_weekday: i64) -> usize {
+    let week = today - (today - first_weekday).rem_euclid(7);
+    if day >= today {
+        1
+    } else if day == today - 1 {
+        2
+    } else if day >= week {
+        3
+    } else if day >= week - 7 {
+        4
+    } else if month == this_month {
+        5
+    } else if month == this_month - 1 {
+        6
+    } else if month / 12 == this_month / 12 {
+        7
+    } else {
+        8
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -225,6 +287,7 @@ fn new_entry(item: &fs::DirEntry, meta: &fs::Metadata) -> Entry {
         lower: name.to_lowercase(),
         size: meta.file_size(),
         modified: meta.last_write_time(),
+        group: 0,
         path,
         name,
         kind,
@@ -246,7 +309,13 @@ fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     Ok(out)
 }
 
-fn sort_entries(entries: &mut [Entry], (key, desc): (SortKey, bool)) {
+fn sort_entries(entries: &mut [Entry], (key, desc): (SortKey, bool), grouped: bool) {
+    let unix = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    let now = (unix.as_nanos() / 100) as u64 + 116_444_736_000_000_000;
+    let (today, weekday) = (local_date(now), first_weekday());
+    for entry in &mut *entries {
+        entry.group = if grouped { date_group(local_date(entry.modified), today, weekday) } else { 0 };
+    }
     entries.sort_by(|a, b| {
         let by_key = match key {
             SortKey::Name => a.lower.cmp(&b.lower),
@@ -254,10 +323,14 @@ fn sort_entries(entries: &mut [Entry], (key, desc): (SortKey, bool)) {
             SortKey::Kind => a.kind.cmp(&b.kind),
             SortKey::Size => a.size.cmp(&b.size),
         };
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then(if desc { by_key.reverse() } else { by_key })
-            .then_with(|| a.lower.cmp(&b.lower))
+        let by_key = if desc { by_key.reverse() } else { by_key };
+        // Sorting by date already puts the groups in order, and mixes folders with files as Windows Explorer does.
+        let before = if grouped && key == SortKey::Modified {
+            by_key
+        } else {
+            a.group.cmp(&b.group).then(b.is_dir.cmp(&a.is_dir)).then(by_key)
+        };
+        before.then_with(|| a.lower.cmp(&b.lower))
     });
 }
 
@@ -505,6 +578,8 @@ const VIEW_MENU: [(&str, usize); 8] = [
 
 /// Row height in the details view.
 const ROW: f32 = 22.0;
+/// Height of a date heading in the other views.
+const HEADING: f32 = 30.0;
 
 /// Folders that accept drops, and where they are on screen.
 type Zones = Vec<(egui::Rect, PathBuf)>;
@@ -543,6 +618,8 @@ struct Explorer {
     places: Vec<(&'static str, PathBuf)>,
     show_hidden: bool,
     sort: (SortKey, bool),
+    /// The Downloads folder has its own order, newest first.
+    downloads_sort: (SortKey, bool),
     /// Scroll until the cursor is visible.
     scroll: bool,
     /// Scroll this row to the top.
@@ -615,6 +692,7 @@ impl Explorer {
             places,
             show_hidden: false,
             sort: (SortKey::Name, false),
+            downloads_sort: (SortKey::Modified, true),
             scroll: false,
             scroll_top: None,
             clip: None,
@@ -648,7 +726,25 @@ impl Explorer {
         self.scroll = true;
         self.sync();
         // The sort order may have changed in another tab.
-        sort_entries(&mut self.tab.entries, self.sort);
+        self.sort_tab();
+    }
+
+    /// Only the Downloads folder is grouped by date, as in Windows Explorer.
+    fn grouped(&self) -> bool {
+        let lower = |p: &Path| PathBuf::from(p.as_os_str().to_ascii_lowercase());
+        self.tab.search.is_none()
+            && self.places.iter().any(|(label, path)| {
+                label.ends_with("Downloads") && lower(path) == lower(&self.tab.dir)
+            })
+    }
+
+    fn sort_mut(&mut self) -> &mut (SortKey, bool) {
+        if self.grouped() { &mut self.downloads_sort } else { &mut self.sort }
+    }
+
+    fn sort_tab(&mut self) {
+        let (sort, grouped) = (*self.sort_mut(), self.grouped());
+        sort_entries(&mut self.tab.entries, sort, grouped);
     }
 
     fn close_tab(&mut self, index: usize) {
@@ -704,8 +800,7 @@ impl Explorer {
     // shortcut: reads on the UI thread, so an unresponsive network folder freezes the window. Move to a thread if that matters.
     fn load(&mut self, dir: PathBuf) -> bool {
         match list_dir(&dir, self.show_hidden) {
-            Ok(mut entries) => {
-                sort_entries(&mut entries, self.sort);
+            Ok(entries) => {
                 if self.tab.search.take().is_some() || dir != self.tab.dir {
                     self.tab.filter.clear();
                     self.status.clear();
@@ -713,6 +808,7 @@ impl Explorer {
                 self.tab.address = dir.display().to_string();
                 self.tab.dir = dir;
                 self.tab.entries = entries;
+                self.sort_tab();
                 let alive: HashSet<_> = self.tab.entries.iter().map(|e| &e.path).collect();
                 self.tab.selected.retain(|p| alive.contains(p));
                 true
@@ -771,7 +867,7 @@ impl Explorer {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         if self.tab.entries.len() != before {
-            sort_entries(&mut self.tab.entries, self.sort);
+            self.sort_tab();
         }
     }
 
@@ -808,6 +904,31 @@ impl Explorer {
         (0..self.tab.entries.len())
             .filter(|&i| self.tab.entries[i].lower.contains(&needle))
             .collect()
+    }
+
+    /// Whether a date heading goes above this row.
+    // shortcut: the list view is in date order but has no headings. Add them if someone misses them there.
+    fn starts_group(&self, rows: &[usize], row: usize) -> bool {
+        let group = |row: usize| self.tab.entries[rows[row]].group;
+        group(row) != 0 && VIEWS[self.view].0 != Layout::List && (row == 0 || group(row) != group(row - 1))
+    }
+
+    fn heading(&self, rows: &[usize], row: usize) -> String {
+        let group = self.tab.entries[rows[row]].group;
+        let count = rows.iter().filter(|&&i| self.tab.entries[i].group == group).count();
+        format!("{} ({count})", t(DATE_GROUPS[group - 1]))
+    }
+
+    /// Splits the rows into lines on screen. Each date group starts a new line.
+    fn lines(&self, rows: &[usize], per_line: usize) -> Vec<Range<usize>> {
+        let mut lines: Vec<Range<usize>> = Vec::new();
+        for row in 0..rows.len() {
+            match lines.last_mut() {
+                Some(line) if line.len() < per_line && !self.starts_group(rows, row) => line.end += 1,
+                _ => lines.push(row..row + 1),
+            }
+        }
+        lines
     }
 
     /// Returns only visible selected items. Files hidden by the filter must never be deleted along with them.
@@ -1018,11 +1139,14 @@ impl Explorer {
                         });
                         let next = match current {
                             None => 0,
-                            Some(i) if matches!(key, Key::ArrowUp | Key::ArrowLeft) => {
-                                i.checked_sub(step).unwrap_or(i)
+                            Some(i) => {
+                                let lines = self.lines(rows, step);
+                                let at = lines.partition_point(|l| l.end <= i);
+                                let back = matches!(key, Key::ArrowUp | Key::ArrowLeft);
+                                let to = if back { at.checked_sub(1) } else { Some(at + 1) };
+                                to.and_then(|to| lines.get(to))
+                                    .map_or(i, |l| (l.start + i - lines[at].start).min(l.end - 1))
                             }
-                            Some(i) if i + step < rows.len() => i + step,
-                            Some(i) => i,
                         };
                         let shift = Modifiers { shift: modifiers.shift, ..Modifiers::NONE };
                         self.select(rows, next, shift);
@@ -1309,29 +1433,59 @@ impl Explorer {
         let mut thumbs = self.thumbs.take().unwrap_or_else(|| Thumbs::new(&ctx));
         let target = if std::mem::take(&mut self.scroll) { self.cursor_row(rows) } else { None };
         let (mut clicked, mut visible, mut top) = (None, Vec::new(), 0);
+        // Where each line starts, leaving room for the date headings.
+        let mut total = 0.0;
+        let mut lines = Vec::new();
+        for line in self.lines(rows, per_line) {
+            if self.starts_group(rows, line.start) {
+                total += HEADING;
+            }
+            lines.push((total, line));
+            total += thick;
+        }
+        let line_of = |row: usize| &lines[lines.partition_point(|(_, l)| l.end <= row)];
         ui.style_mut().always_scroll_the_only_direction = true;
         let mut area = egui::ScrollArea::new([down, !down]).id_salt(("grid", down)).auto_shrink(false);
-        if let Some(row) = self.scroll_top.take() {
-            area = area.scroll_offset(egui::Vec2::splat((row / per_line) as f32 * thick));
+        if let Some(row) = self.scroll_top.take().filter(|row| *row < rows.len()) {
+            area = area.scroll_offset(egui::Vec2::splat(line_of(row).0));
         }
         area.show_viewport(ui, |ui, view| {
-            let total = rows.len().div_ceil(per_line) as f32 * thick;
             let origin = ui.min_rect().min;
             ui.set_min_size(if down { egui::vec2(total, 0.0) } else { egui::vec2(0.0, total) });
-            let place = |i: usize| {
-                let (line, along) = ((i / per_line) as f32, (i % per_line) as f32);
-                let at = if down { egui::vec2(line, along) } else { egui::vec2(along, line) };
-                egui::Rect::from_min_size(origin + at * cell, cell).shrink(1.0)
+            let place = |start: f32, along: usize| {
+                let along = along as f32 * item;
+                let at = if down { egui::vec2(start, along) } else { egui::vec2(along, start) };
+                egui::Rect::from_min_size(origin + at, cell).shrink(1.0)
             };
             if let Some(row) = target {
-                ui.scroll_to_rect(place(row), None);
+                let (start, line) = line_of(row);
+                let mut rect = place(*start, row - line.start);
+                if self.starts_group(rows, line.start) {
+                    rect.min.y -= HEADING;
+                }
+                ui.scroll_to_rect(rect, None);
             }
             let (from, to) = if down { (view.left(), view.right()) } else { (view.top(), view.bottom()) };
-            top = ((from + 0.5) / thick).max(0.0) as usize * per_line;
-            let end = ((to / thick).ceil().max(0.0) as usize * per_line).min(rows.len());
-            for index in top..end {
+            let start = lines.partition_point(|l| l.0 + thick <= from + 0.5);
+            let end = lines.partition_point(|l| l.0 - HEADING < to).max(start);
+            top = lines.get(start).map_or(0, |l| l.1.start);
+            for (start, line) in &lines[start..end] {
+                if self.starts_group(rows, line.start) {
+                    let y = origin.y + start - HEADING;
+                    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+                    ui.painter().hline(ui.max_rect().x_range(), y + 3.0, stroke);
+                    ui.painter().text(
+                        egui::pos2(origin.x + 4.0, y + HEADING / 2.0 + 2.0),
+                        egui::Align2::LEFT_CENTER,
+                        self.heading(rows, line.start),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    );
+                }
+            }
+            for (start, index) in lines[start..end].iter().flat_map(|(s, l)| l.clone().map(move |i| ((*s, i - l.start), i))) {
                 let entry = &self.tab.entries[rows[index]];
-                let rect = place(index);
+                let rect = place(start.0, start.1);
                 let response = ui.interact(rect, ui.scope_id().with(&entry.path), egui::Sense::click_and_drag());
                 if self.tab.selected.contains(&entry.path) {
                     ui.painter().rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
@@ -1428,6 +1582,15 @@ impl Explorer {
         self.step = (1, 0);
         let (kind, kind_width) = if in_folder { (t("Type"), 110.0) } else { (t("Location"), 340.0) };
         let row_height = ROW + ui.spacing().item_spacing.y;
+        // None is a date heading for the row below it.
+        let mut lines = Vec::with_capacity(rows.len());
+        for row in 0..rows.len() {
+            if self.starts_group(rows, row) {
+                lines.push(None);
+            }
+            lines.push(Some(row));
+        }
+        let line_of = |row: usize| lines.iter().position(|l| *l == Some(row)).unwrap_or(0);
         let mut table = TableBuilder::new(ui)
             .id_salt(in_folder)
             .striped(true)
@@ -1441,14 +1604,16 @@ impl Explorer {
             .column(Column::initial(kind_width).clip(true))
             .column(Column::initial(90.0).clip(true));
         if let Some(row) = self.scroll_top.take() {
-            table = table.vertical_scroll_offset(row as f32 * row_height);
+            table = table.vertical_scroll_offset(line_of(row) as f32 * row_height);
         } else if std::mem::take(&mut self.scroll)
             && let Some(row) = self.cursor_row(rows)
         {
-            table = table.scroll_to_row(row, None);
+            // Going to the first file also shows the heading above it.
+            table = table.scroll_to_row(if row == 0 { 0 } else { line_of(row) }, None);
         }
         let mut first = usize::MAX;
-        let mut sort = self.sort;
+        let old_sort = *self.sort_mut();
+        let mut sort = old_sort;
         let mut clicked = None;
         table
             .header(24.0, |mut header| {
@@ -1464,8 +1629,17 @@ impl Explorer {
                 }
             })
             .body(|body| {
-                body.rows(ROW, rows.len(), |mut row| {
-                    let index = row.index();
+                body.rows(ROW, lines.len(), |mut row| {
+                    let Some(index) = lines[row.index()] else {
+                        row.set_hovered(false);
+                        row.set_overline(true);
+                        let heading = self.heading(rows, lines[row.index() + 1].unwrap());
+                        row.col(|ui| _ = ui.add(egui::Label::new(heading).selectable(false).truncate()));
+                        for _ in 0..3 {
+                            row.col(|_| {});
+                        }
+                        return;
+                    };
                     first = first.min(index);
                     let entry = &self.tab.entries[rows[index]];
                     row.set_selected(self.tab.selected.contains(&entry.path));
@@ -1490,9 +1664,9 @@ impl Explorer {
             self.select(rows, row, modifiers);
         }
         self.first = if first == usize::MAX { 0 } else { first };
-        if sort != self.sort {
-            self.sort = sort;
-            sort_entries(&mut self.tab.entries, sort);
+        if sort != old_sort {
+            *self.sort_mut() = sort;
+            self.sort_tab();
         }
     }
 
@@ -1896,7 +2070,7 @@ mod tests {
         new_folder(&dir).unwrap();
         let mut list = list_dir(&dir, false).unwrap();
         let mut names = |sort| {
-            sort_entries(&mut list, sort);
+            sort_entries(&mut list, sort, false);
             list.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
         };
         assert_eq!(names((SortKey::Name, false)), ["New folder", "New folder (2)", "big", "Small"]);
@@ -2244,6 +2418,81 @@ mod tests {
         }
         assert!(app.status.is_empty(), "{}", app.status);
         assert!(dir.join("0").join("01.png").exists() && !dir.join("01.png").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dates_fall_into_the_right_group() {
+        // Wednesday (day 0 is a Monday), in the third month of a year.
+        let (today, month) = (702, 24 + 2);
+        let group = |day, month| date_group((day, month), (today, 26), 0);
+        assert_eq!([703, 702, 701, 700, 699, 693, 692].map(|d| group(d, month)), [1, 1, 2, 3, 4, 4, 5]);
+        assert_eq!([25, 24, 23].map(|m| group(600, m)), [6, 7, 8]);
+        // With weeks starting on Sunday.
+        assert_eq!([699, 698, 692, 691].map(|d| date_group((d, month), (today, 26), 6)), [3, 4, 4, 5]);
+        // In January, last month is in the previous year.
+        assert_eq!([11, 10].map(|m| date_group((600, m), (today, 12), 0)), [6, 8]);
+        assert!((0..7).contains(&first_weekday()));
+        let monday = local_date(133_801_632_000_000_000); // 2025-01-01 12:00 UTC, a Wednesday
+        assert!((1..=3).contains(&(monday.0 % 7)) && monday.1 == 2025 * 12, "{monday:?}");
+    }
+
+    #[test]
+    fn only_downloads_is_grouped_by_date() {
+        let dir = temp("groups");
+        let file = |name: &str, days: u64| {
+            let path = dir.join(name);
+            fs::write(&path, "\0").unwrap();
+            let time = SystemTime::now() - Duration::from_secs(days * 86400);
+            fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        };
+        for (name, days) in [("z", 0), ("b", 0), ("c", 0), ("old1", 900), ("old2", 901), ("old3", 902)] {
+            file(name, days);
+        }
+        fs::create_dir(dir.join("new")).unwrap();
+        fs::create_dir(dir.join("other")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Explorer::new();
+        app.places = vec![("📥 Downloads", dir.to_str().unwrap().to_uppercase().into())];
+        app.go(dir.clone());
+        let names = |app: &Explorer| app.tab.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&app)[5..], ["old1", "old2", "old3"]);
+        app.downloads_sort = (SortKey::Name, false);
+        app.sort_tab();
+        assert_eq!(names(&app), ["new", "other", "b", "c", "z", "old1", "old2", "old3"]);
+        let rows = app.rows();
+        let starts = |app: &Explorer| (0..rows.len()).filter(|&r| app.starts_group(&rows, r)).collect::<Vec<_>>();
+        assert_eq!(starts(&app), [0, 5]);
+        assert_eq!(app.heading(&rows, 5), "A long time ago (3)");
+        assert_eq!(app.lines(&rows, 3), [0..3, 3..5, 5..8]);
+
+        let frame = |app: &mut Explorer, events| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 640.0));
+            let input = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+            _ = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
+        };
+        for view in 0..VIEWS.len() {
+            app.set_view(view);
+            app.tab.cursor = Some(dir.join("c"));
+            app.scroll = true;
+            frame(&mut app, vec![]);
+            frame(&mut app, vec![]);
+            assert_eq!(app.first, 0);
+        }
+        // The arrow keys keep the column when they cross a heading.
+        app.set_view(8);
+        frame(&mut app, vec![]);
+        for (key, name) in [(Key::ArrowUp, "c"), (Key::ArrowDown, "old3"), (Key::ArrowUp, "b"), (Key::ArrowRight, "c")] {
+            let modifiers = Modifiers::NONE;
+            frame(&mut app, vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+            assert_eq!(app.tab.cursor, Some(dir.join(name)), "{key:?}");
+        }
+
+        app.go(dir.join("other"));
+        assert!(!app.grouped() && *app.sort_mut() == (SortKey::Name, false));
+        file("other\\x", 900);
+        app.sync();
+        assert_eq!(app.tab.entries[0].group, 0);
         fs::remove_dir_all(dir).unwrap();
     }
 
